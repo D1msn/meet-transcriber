@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from "react
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowUp, Check, Copy, FileText, Paperclip, Quote, Trash2, X } from "lucide-react";
+import { AssistantReplyMeta } from "../../components/AssistantReplyMeta";
 import { ConsentCard, LiveToolsList, StoredToolEntry } from "../../components/ChatToolBlocks";
 import { MarkdownView } from "../../components/MarkdownView";
 import { ScrollToBottomButton } from "../../components/ScrollToBottomButton";
@@ -393,10 +394,6 @@ export function AssistantTab({ recordingId, chat, fontSize, quote, onClearQuote 
             const msgAttachments = Array.isArray(rawAtts)
               ? rawAtts.filter((x): x is string => typeof x === "string" && x.length > 0)
               : [];
-            const provider =
-              typeof (m as unknown as Record<string, unknown>).provider === "string"
-                ? ((m as unknown as Record<string, unknown>).provider as string)
-                : null;
 
             if (isUser) {
               return (
@@ -437,13 +434,14 @@ export function AssistantTab({ recordingId, chat, fontSize, quote, onClearQuote 
                       : "meet-chat-text text-foreground/95"
                   }
                 />
-                <div className="flex items-center gap-2 pt-0.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
+                <div className="flex min-w-0 items-center gap-2 pt-0.5">
+                  <AssistantReplyMeta entry={m} />
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <button
                         type="button"
                         onClick={() => copyReply(m.id, m.text ?? "")}
-                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted transition-colors hover:bg-surface-secondary hover:text-foreground"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted opacity-0 transition-opacity group-hover/msg:opacity-100 focus:opacity-100 hover:bg-surface-secondary hover:text-foreground"
                       >
                         {copiedId === m.id ? (
                           <>
@@ -460,9 +458,6 @@ export function AssistantTab({ recordingId, chat, fontSize, quote, onClearQuote 
                     </TooltipTrigger>
                     <TooltipContent side="bottom">Скопировать ответ</TooltipContent>
                   </Tooltip>
-                  {provider && (
-                    <span className="text-[10.5px] text-muted/60">{provider}</span>
-                  )}
                 </div>
               </div>
             );

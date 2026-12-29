@@ -57,6 +57,8 @@ const MOCK_CHAT: ChatEntry[] = [
     at: 1700000002,
     seq: 2,
     after_meeting: false,
+    model: "chat-model",
+    elapsed_ms: 3210,
     buttons: ["Открыть подробности", "Не надо"],
   },
 ];
@@ -160,6 +162,7 @@ describe("ActiveRecordingView", () => {
       ).toBeGreaterThan(0);
     });
 
+    expect(screen.getByTitle("Запрошено: chat-model")).toHaveTextContent("Запрос: chat-model · 3,2 с");
     expect(screen.getByText("Голосом")).toBeInTheDocument();
     expect(screen.getByText("Ассистент, проверь SMDEV-42")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Открыть подробности" })).toBeInTheDocument();

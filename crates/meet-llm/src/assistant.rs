@@ -4,7 +4,7 @@
 use crate::consent::{AutonomyMode, ConsentGate};
 use crate::provider::{
     complete_interactive, strip_think_blocks, AssistantStreamEvent, ConsentPrompt, LlmConfig,
-    LlmError, LlmRequest,
+    LlmError, LlmRequest, LlmResponse,
 };
 use crate::tasks::{
     format_transcript_for_llm, load_transcript, wrap_transcript_fence, PROMPT_INJECTION_GUARD,
@@ -299,6 +299,21 @@ fn apply_chat_patch(target: &mut ChatEntry, patch: &Map<String, Value>) {
             }
         }
     }
+}
+
+pub(crate) fn assistant_reply_extra(resp: &LlmResponse) -> Map<String, Value> {
+    let mut extra = Map::new();
+    extra.insert("v".into(), serde_json::json!(1));
+    extra.insert("rec".into(), serde_json::json!("msg"));
+    extra.insert("provider".into(), serde_json::json!(resp.provider));
+    if let Some(model) = &resp.model {
+        extra.insert("model".into(), serde_json::json!(model));
+    }
+    if let Some(model) = &resp.response_model {
+        extra.insert("response_model".into(), serde_json::json!(model));
+    }
+    extra.insert("elapsed_ms".into(), serde_json::json!(resp.elapsed_ms));
+    extra
 }
 
 /// Добавить одну запись в `assistant/chat.jsonl` в формате 0.6.8+ (`"v": 1, "rec": "msg"`).
@@ -748,15 +763,6 @@ where
     let mut reply_seq = next_seq + 1;
     persist_tool_entries(folder, &recorded_tools, &mut reply_seq, reply_ts, true);
 
-    let mut reply_extra = Map::new();
-    reply_extra.insert("v".into(), serde_json::json!(1));
-    reply_extra.insert("rec".into(), serde_json::json!("msg"));
-    reply_extra.insert("provider".into(), serde_json::json!(resp.provider));
-    if let Some(ref m) = resp.model {
-        reply_extra.insert("model".into(), serde_json::json!(m));
-    }
-    reply_extra.insert("elapsed_ms".into(), serde_json::json!(resp.elapsed_ms));
-
     let clean_text = strip_think_blocks(&resp.text).trim().to_string();
     let assistant_entry = ChatEntry {
         id: Uuid::new_v4().to_string(),
@@ -765,7 +771,7 @@ where
         at: Some(reply_ts),
         seq: Some(reply_seq),
         after_meeting: true,
-        extra: reply_extra,
+        extra: assistant_reply_extra(&resp),
     };
     append_chat_entry(folder, &assistant_entry)?;
 
@@ -1026,12 +1032,6 @@ where
         persist_tool_entries(dir, &recorded_tools, &mut reply_seq, reply_ts, false);
     }
 
-    let mut reply_extra = Map::new();
-    reply_extra.insert("v".into(), serde_json::json!(1));
-    reply_extra.insert("rec".into(), serde_json::json!("msg"));
-    reply_extra.insert("provider".into(), serde_json::json!(resp.provider));
-    reply_extra.insert("elapsed_ms".into(), serde_json::json!(resp.elapsed_ms));
-
     let clean_text = strip_think_blocks(&resp.text).trim().to_string();
     let assistant_entry = ChatEntry {
         id: Uuid::new_v4().to_string(),
@@ -1040,7 +1040,7 @@ where
         at: Some(reply_ts),
         seq: Some(reply_seq),
         after_meeting: false,
-        extra: reply_extra,
+        extra: assistant_reply_extra(&resp),
     };
     if let Some(dir) = folder {
         let _ = append_chat_entry(dir, &assistant_entry);
@@ -1072,8 +1072,30 @@ mod tests {
         assert_eq!(written["v"], 1);
         assert_eq!(written["rec"], "msg");
 
+        let reply = LlmResponse {
+            text: "Ответ".into(),
+            provider: "openai".into(),
+            model: Some("alias".into()),
+            response_model: Some("served-model".into()),
+            elapsed_ms: 3200,
+        };
+        let e2 = ChatEntry {
+            id: "2".into(),
+            kind: "assistant".into(),
+            text: Some(reply.text.clone()),
+            seq: Some(2),
+            extra: assistant_reply_extra(&reply),
+            ..e1
+        };
+        append_chat_entry(dir.path(), &e2).unwrap();
+
         let loaded = load_chat(dir.path());
-        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.len(), 2);
+        let entry = serde_json::to_value(&loaded[1]).unwrap();
+        assert_eq!(entry["provider"], "openai");
+        assert_eq!(entry["model"], "alias");
+        assert_eq!(entry["response_model"], "served-model");
+        assert_eq!(entry["elapsed_ms"], 3200);
         assert_eq!(loaded[0].text.as_deref(), Some("Что решили по релизу?"));
         clear_chat(dir.path()).unwrap();
         assert!(load_chat(dir.path()).is_empty());

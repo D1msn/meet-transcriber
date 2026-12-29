@@ -107,6 +107,9 @@ describe("LiveHud E2E interactions", () => {
         at: 100,
         seq: 1,
         after_meeting: false,
+        provider: "openai",
+        response_model: "live-model",
+        elapsed_ms: 1000,
         pin: true,
         buttons: ["Да, проверь", "Не надо"],
       },
@@ -168,6 +171,7 @@ describe("LiveHud E2E interactions", () => {
 
     // 1. Закреплённое проактивное сообщение и его кнопки
     expect(await screen.findByText("Вопрос к вам")).toBeInTheDocument();
+    expect(screen.getByTitle(/Модель в ответе: live-model/)).toHaveTextContent("live-model · 1,0 с");
     const btnCheck = screen.getByRole("button", { name: "Да, проверь" });
     fireEvent.click(btnCheck);
     await waitFor(() => expect(mockApi.clickLiveButton).toHaveBeenCalledWith("Да, проверь"));

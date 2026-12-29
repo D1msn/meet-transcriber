@@ -90,6 +90,12 @@ export interface ChatEntry {
   at: number | null;
   seq: number | null;
   after_meeting: boolean;
+  status?: string;
+  provider?: string;
+  /** ID из запроса; не означает, что провайдер использовал именно эту модель. */
+  model?: string;
+  response_model?: string;
+  elapsed_ms?: number;
   buttons?: string[];
   pin?: boolean;
   proactive?: boolean;

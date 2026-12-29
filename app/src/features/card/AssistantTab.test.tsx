@@ -48,6 +48,35 @@ describe("AssistantTab E2E", () => {
     mockApi.clearAssistantChat.mockResolvedValue(undefined);
   });
 
+  it("shows each saved reply's model and time without guessing missing metadata", async () => {
+    const reply = { kind: "assistant", text: "Ответ", at: null, seq: null, after_meeting: true };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <AssistantTab
+            recordingId="example"
+            chat={[
+              { ...reply, id: "1", model: "alias", response_model: "vendor/model", provider: "openai", elapsed_ms: 3200 },
+              { ...reply, id: "2", kind: "agent", provider: "codex", elapsed_ms: 0 },
+              { ...reply, id: "3" },
+              { ...reply, id: "4", kind: "system", model: "ignored" },
+              { ...reply, id: "5", status: "pending", model: "ignored" },
+            ]}
+            quote={null}
+            onClearQuote={vi.fn()}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+
+    const meta = await screen.findByTitle(/Модель в ответе: vendor\/model/);
+    expect(meta).toHaveTextContent("vendor/model (запрос: alias) · 3,2 с");
+    expect(meta.title).toContain("Запрошено: alias");
+    expect(meta.title).toContain("Провайдер: openai");
+    expect(screen.getByTitle("Провайдер: codex")).toHaveTextContent("codex · 0,0 с");
+    expect(screen.queryByText(/ignored|claude|openai/)).not.toBeInTheDocument();
+  });
+
   it("shows harness skills on '/' and sends questions with quote", async () => {
     const qc = new QueryClient();
     const onClearQuote = vi.fn();

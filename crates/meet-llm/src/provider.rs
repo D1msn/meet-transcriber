@@ -522,7 +522,11 @@ pub struct LlmRequest {
 pub struct LlmResponse {
     pub text: String,
     pub provider: String,
+    /// Модель, запрошенная клиентом, а не подтверждение от провайдера.
     pub model: Option<String>,
+    /// ID из ответа API, если сервер его сообщил.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_model: Option<String>,
     pub elapsed_ms: u64,
 }
 
@@ -1211,17 +1215,23 @@ where
     let t0 = Instant::now();
     info!(provider = %chosen, model = ?cfg.model, "Запрос к ИИ-провайдеру");
 
-    let text = match chosen.as_str() {
-        "agy" => run_agy(cfg, req, &mut on_event, &mut on_consent)?,
-        "claude" => run_claude(cfg, req, &mut on_event, &mut on_consent)?,
-        "codex" => run_codex(cfg, req, &mut on_event, &mut on_consent)?,
+    let mut model = cfg
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let (text, response_model) = match chosen.as_str() {
+        "agy" => (run_agy(cfg, req, &mut on_event, &mut on_consent)?, None),
+        "claude" => (run_claude(cfg, req, &mut on_event, &mut on_consent)?, None),
+        "codex" => (run_codex(cfg, req, &mut on_event, &mut on_consent)?, None),
         "openai" => {
             let mut chunk_cb = |d: &str| {
                 on_event(AssistantStreamEvent::TextDelta {
                     delta: d.to_string(),
                 });
             };
-            run_openai(cfg, req, &mut chunk_cb)?
+            let requested = model.get_or_insert("gpt-4o-mini");
+            run_openai(cfg, req, requested, &mut chunk_cb)?
         }
         _ => return Err(LlmError::NoProviderAvailable),
     };
@@ -1229,7 +1239,8 @@ where
     Ok(LlmResponse {
         text: text.trim().to_string(),
         provider: chosen,
-        model: cfg.model.clone(),
+        model: model.map(String::from),
+        response_model,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
 }
@@ -4228,20 +4239,37 @@ fn build_openai_body(
     body
 }
 
-fn parse_openai_sse_line(line: &str) -> Option<String> {
+fn openai_response_model(json: &serde_json::Value) -> Option<String> {
+    json.get("model")?
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(String::from)
+}
+
+fn parse_openai_sse_line(line: &str, response_model: &mut Option<String>) -> Option<String> {
     let trimmed = line.trim();
     let data = trimmed.strip_prefix("data:")?.trim();
     if data.is_empty() || data == "[DONE]" {
         return None;
     }
     let val: serde_json::Value = serde_json::from_str(data).ok()?;
+    // ID может прийти в служебном чанке без текста.
+    if response_model.is_none() {
+        *response_model = openai_response_model(&val);
+    }
     val.pointer("/choices/0/delta/content")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(String::from)
 }
 
-fn run_openai<F>(cfg: &LlmConfig, req: &LlmRequest, on_chunk: &mut F) -> Result<String, LlmError>
+fn run_openai<F>(
+    cfg: &LlmConfig,
+    req: &LlmRequest,
+    model: &str,
+    on_chunk: &mut F,
+) -> Result<(String, Option<String>), LlmError>
 where
     F: FnMut(&str),
 {
@@ -4257,13 +4285,6 @@ where
 
     let (url, _) = openai_api_endpoints(base);
     let is_ollama = base.contains(":11434");
-
-    let model = cfg
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("gpt-4o-mini");
 
     let mut messages = Vec::new();
     if !req.system.trim().is_empty() {
@@ -4307,15 +4328,16 @@ where
                     .to_ascii_lowercase();
                 if use_stream && !content_type.contains("application/json") {
                     let mut full = String::new();
+                    let mut response_model = None;
                     let reader = BufReader::new(resp.body_mut().as_reader());
                     for line in reader.lines().map_while(Result::ok) {
-                        if let Some(delta) = parse_openai_sse_line(&line) {
+                        if let Some(delta) = parse_openai_sse_line(&line, &mut response_model) {
                             full.push_str(&delta);
                             on_chunk(&delta);
                         }
                     }
                     if !full.trim().is_empty() {
-                        return Ok(full);
+                        return Ok((full, response_model));
                     }
                     // Фолбэк на обычный ответ, если сервер не поддержал SSE
                     use_stream = false;
@@ -4346,7 +4368,7 @@ where
                 if use_stream {
                     on_chunk(&text);
                 }
-                return Ok(text);
+                return Ok((text, openai_response_model(&json)));
             }
             Err(ureq::Error::StatusCode(400)) if use_stream => {
                 warn!("Сервер OpenAI API вернул HTTP 400 на stream=true — повторяю без стриминга");
@@ -4587,14 +4609,17 @@ mod tests {
         assert_eq!(r2.as_deref(), Some("Итог"));
         assert!(e2.is_none());
 
+        let mut model = None;
         assert_eq!(
             parse_openai_sse_line(
-                r#"data: {"choices":[{"delta":{"content":"мир"}}]}"#
+                r#"data: {"choices":[{"delta":{"content":"мир"}}]}"#,
+                &mut model,
             )
             .as_deref(),
             Some("мир")
         );
-        assert!(parse_openai_sse_line("data: [DONE]").is_none());
+        assert!(parse_openai_sse_line("data: [DONE]", &mut model).is_none());
+        assert!(model.is_none());
     }
 
     #[test]
@@ -5054,7 +5079,7 @@ for line in sys.stdin:
         let addr = listener.local_addr().unwrap();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
@@ -5098,6 +5123,7 @@ for line in sys.stdin:
                     let _ = stream.write_all(resp.as_bytes());
                 } else if req_str.contains("\"stream\":true") {
                     let body = concat!(
+                        "data: {\"model\":\"stream-model\",\"choices\":[]}\n\n",
                         "data: {\"choices\":[{\"delta\":{\"content\":\"При\"}}]}\n\n",
                         "data: {\"choices\":[{\"delta\":{\"content\":\"вет\"}}]}\n\n",
                         "data: [DONE]\n\n"
@@ -5109,7 +5135,7 @@ for line in sys.stdin:
                     );
                     let _ = stream.write_all(resp.as_bytes());
                 } else {
-                    let body = r#"{"choices":[{"message":{"content":"OK"}}]}"#;
+                    let body = r#"{"model":"json-model","choices":[{"message":{"content":"OK"}}]}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -5159,8 +5185,14 @@ for line in sys.stdin:
         .unwrap();
         assert_eq!(resp.text, "Привет");
         assert_eq!(chunks, vec!["При", "вет"]);
+        assert_eq!(resp.model, cfg.model);
+        assert_eq!(resp.response_model.as_deref(), Some("stream-model"));
 
-        let _ = server.join();
+        let resp = complete(&LlmConfig { model: None, ..cfg }, &LlmRequest::default()).unwrap();
+        assert_eq!(resp.text, "OK");
+        assert_eq!(resp.model.as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(resp.response_model.as_deref(), Some("json-model"));
+        server.join().unwrap();
     }
 
     #[cfg(unix)]

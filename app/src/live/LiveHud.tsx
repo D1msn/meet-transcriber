@@ -32,6 +32,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { AssistantReplyMeta } from "../components/AssistantReplyMeta";
 import { ConsentCard, LiveToolsList, StoredToolEntry } from "../components/ChatToolBlocks";
 import { MarkdownView } from "../components/MarkdownView";
 import { ScrollToBottomButton } from "../components/ScrollToBottomButton";
@@ -1763,6 +1764,7 @@ export function LiveHud() {
                               </div>
                             )}
                             <MarkdownView content={m.text ?? ""} className="meet-chat-text text-foreground/95" />
+                            <AssistantReplyMeta entry={m} />
                             {msgButtons.length > 0 && (
                               <div className="flex flex-wrap gap-1.5 pt-0.5">
                                 {msgButtons.map((btn) => (

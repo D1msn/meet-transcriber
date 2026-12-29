@@ -9,7 +9,7 @@
 //!   `_SUMMARY_PERSONAL` с JSON-операциями (`topic`, `add`, `update`, `remove`, `none`) —
 //!   не засоряет общий чат.
 
-use crate::assistant::{append_chat_entry, build_kb_map, load_chat};
+use crate::assistant::{append_chat_entry, assistant_reply_extra, build_kb_map, load_chat};
 use crate::consent::AutonomyMode;
 use crate::provider::{
     complete, complete_interactive, strip_think_blocks, AssistantStreamEvent, ConsentPrompt,
@@ -793,11 +793,7 @@ where
             explains,
         } = act
         {
-            let mut extra = Map::new();
-            extra.insert("v".into(), serde_json::json!(1));
-            extra.insert("rec".into(), serde_json::json!("msg"));
-            extra.insert("provider".into(), serde_json::json!(resp.provider));
-            extra.insert("elapsed_ms".into(), serde_json::json!(resp.elapsed_ms));
+            let mut extra = assistant_reply_extra(&resp);
             if is_proactive {
                 extra.insert("proactive".into(), serde_json::json!(true));
             }

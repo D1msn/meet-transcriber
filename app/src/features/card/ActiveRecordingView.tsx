@@ -25,6 +25,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { AssistantReplyMeta } from "../../components/AssistantReplyMeta";
 import { ConsentCard, LiveToolsList, StoredToolEntry } from "../../components/ChatToolBlocks";
 import { MarkdownView } from "../../components/MarkdownView";
 import { MeetRingMark } from "../../components/MeetRingMark";
@@ -803,6 +804,7 @@ export function ActiveRecordingView({
                 </div>
               )}
               <MarkdownView content={entry.text ?? ""} className="meet-chat-text" />
+              <AssistantReplyMeta entry={entry} />
 
               {buttons.length > 0 && (
                 <div className="mt-2 flex flex-wrap gap-1.5">
