@@ -12,7 +12,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
-import { SelectField } from "./ui/select";
+import { SelectField, type SelectOption } from "./ui/select";
 import { Spinner } from "./ui/spinner";
 import { api } from "../lib/ipc";
 import type { ProviderInfo } from "../lib/types";
@@ -45,6 +45,19 @@ export function formatAiTargetLabel(
   return target.model ? `${provName} (${target.model})` : provName;
 }
 
+function useRunModels(provider: string, enabled: boolean) {
+  const { data = [], isFetching, isError } = useQuery({
+    queryKey: ["llm-models", provider],
+    queryFn: () => api.listLlmModels(provider),
+    enabled,
+    staleTime: provider === "codex" ? 0 : 60_000,
+    networkMode: provider === "codex" ? "always" : "online",
+  });
+  // При ошибке обновления React Query сохраняет прошлые данные.
+  const models = provider === "codex" && isError ? [] : data;
+  return { models, isFetching };
+}
+
 function ProviderModelsSubmenu({
   provider,
   isDefault,
@@ -55,12 +68,7 @@ function ProviderModelsSubmenu({
   onRun: (target: AiRunTarget) => void;
 }) {
   const [opened, setOpened] = useState(false);
-  const { data: models = [], isFetching } = useQuery({
-    queryKey: ["llm-models", provider.id],
-    queryFn: () => api.listLlmModels(provider.id),
-    enabled: opened && provider.available,
-    staleTime: 60_000,
-  });
+  const { models, isFetching } = useRunModels(provider.id, opened && provider.available);
 
   if (!provider.available) {
     return (
@@ -222,12 +230,10 @@ export function AiModelPickerSection({
   });
 
   const selectedProvider = value.provider ?? "";
-  const { data: models = [], isFetching: modelsLoading } = useQuery({
-    queryKey: ["llm-models", selectedProvider],
-    queryFn: () => api.listLlmModels(selectedProvider),
-    enabled: Boolean(selectedProvider),
-    staleTime: 60_000,
-  });
+  const { models, isFetching: modelsLoading } = useRunModels(
+    selectedProvider,
+    Boolean(selectedProvider),
+  );
 
   const providerOptions = [
     {
@@ -241,10 +247,13 @@ export function AiModelPickerSection({
       .map((p) => ({ value: p.id, label: p.name })),
   ];
 
-  const modelOptions = [
+  const modelOptions: SelectOption[] = [
     { value: "", label: "Модель по умолчанию" },
     ...models.map((m) => ({ value: m.id, label: m.label || m.id })),
   ];
+  if (selectedProvider === "codex" && value.model && !models.some((m) => m.id === value.model)) {
+    modelOptions.push({ value: value.model, label: `${value.model} (нет в списке)`, disabled: true });
+  }
 
   return (
     <div className={compact ? "space-y-1.5" : "space-y-2"}>

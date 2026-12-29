@@ -752,12 +752,9 @@ pub fn list_provider_models(cfg: &LlmConfig, provider_override: Option<&str>) ->
             ModelOption { id: "opus".into(), label: "Claude Opus (максимальное качество)".into() },
             ModelOption { id: "haiku".into(), label: "Claude Haiku (быстрая)".into() },
         ],
-        "codex" => vec![
-            ModelOption { id: "gpt-5.4".into(), label: "GPT-5.4 (рекомендуется)".into() },
-            ModelOption { id: "gpt-5.3-codex".into(), label: "GPT-5.3 Codex".into() },
-            ModelOption { id: "gpt-5.4-mini".into(), label: "GPT-5.4 Mini (быстрая)".into() },
-            ModelOption { id: "o3".into(), label: "o3 (рассуждения)".into() },
-        ],
+        "codex" => find_binary("codex")
+            .and_then(|bin| list_codex_models(codex_server_command(&bin, cfg), CLI_MODELS_TIMEOUT))
+            .unwrap_or_default(),
         "openai" => {
             let Some(base) = cfg.openai_base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                 return Vec::new();
@@ -1672,7 +1669,7 @@ where
     }
 }
 
-fn send_acp_rpc(stdin: &mut std::process::ChildStdin, payload: &serde_json::Value) -> Result<(), LlmError> {
+fn send_acp_rpc(stdin: &mut impl Write, payload: &serde_json::Value) -> Result<(), LlmError> {
     let line = serde_json::to_string(payload).map_err(|e| LlmError::InvalidJson(e.to_string()))?;
     stdin
         .write_all(line.as_bytes())
@@ -3284,6 +3281,120 @@ where
     run_codex_stream_json(cmd, &combine_prompt(req), on_event)
 }
 
+fn codex_server_command(bin: &std::path::Path, cfg: &LlmConfig) -> Command {
+    let mut cmd = command_for_cli_binary(bin);
+    apply_proxy_env(&mut cmd, cfg);
+    cmd.arg("app-server");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+fn spawn_codex_server(mut cmd: Command, stderr: Stdio) -> Result<ChildGuard, LlmError> {
+    configure_isolated_process_group(&mut cmd);
+    Ok(ChildGuard(
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .map_err(|e| LlmError::Exec {
+                provider: "codex".into(),
+                message: e.to_string(),
+            })?,
+    ))
+}
+
+fn codex_initialize() -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "clientInfo": { "name": "meet", "title": "Meet", "version": env!("CARGO_PKG_VERSION") },
+            "capabilities": { "experimentalApi": true }
+        }
+    })
+}
+
+fn codex_initialized() -> serde_json::Value {
+    serde_json::json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} })
+}
+
+fn list_codex_models(mut cmd: Command, timeout: Duration) -> Option<Vec<ModelOption>> {
+    suppress_cli_browser(&mut cmd);
+    let mut child = spawn_codex_server(cmd, Stdio::null()).ok()?;
+    let stdin = child.0.stdin.take()?;
+    let stdout = child.0.stdout.take()?;
+    // Один таймаут на весь обмен, включая запись и все страницы. ChildGuard остаётся
+    // у вызывающего потока: не ждём EOF от долгоживущего app-server.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(codex_model_catalog(stdin, stdout));
+    });
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
+/// Только каталог, без thread/start и turn/start. Неполный список не выдаём за доступный.
+fn codex_model_catalog(mut stdin: impl Write, stdout: impl Read) -> Option<Vec<ModelOption>> {
+    use serde_json::{json, Value};
+    use std::collections::HashSet;
+
+    let mut lines = BufReader::new(stdout.take(MAX_CLI_STDOUT_BYTES as u64)).lines();
+    let mut reply = |id: u64| {
+        for line in lines.by_ref() {
+            let Ok(mut msg) = serde_json::from_str::<Value>(&line.ok()?) else {
+                continue;
+            };
+            if msg.get("method").is_some() || msg["id"] != id {
+                continue;
+            }
+            if msg.get("error").is_some() || !msg["result"].is_object() {
+                return None;
+            }
+            return Some(msg["result"].take());
+        }
+        None
+    };
+
+    send_acp_rpc(&mut stdin, &codex_initialize()).ok()?;
+    reply(1)?;
+    send_acp_rpc(&mut stdin, &codex_initialized()).ok()?;
+
+    let mut models = Vec::new();
+    let mut ids = HashSet::new();
+    let mut cursors = HashSet::new();
+    let mut cursor = None;
+    let mut request_id = 2;
+    loop {
+        let request = json!({
+            "jsonrpc": "2.0", "id": request_id, "method": "model/list",
+            "params": { "includeHidden": false, "cursor": cursor }
+        });
+        send_acp_rpc(&mut stdin, &request).ok()?;
+        let page = reply(request_id)?;
+        for model in page["data"].as_array()? {
+            let id = model["id"].as_str().unwrap_or_default().trim();
+            if model["hidden"] == true || id.is_empty() || !ids.insert(id.to_owned()) {
+                continue;
+            }
+            let label = model["displayName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id);
+            models.push(ModelOption { id: id.into(), label: label.into() });
+        }
+        match &page["nextCursor"] {
+            Value::Null => return Some(models),
+            Value::String(next) if next.is_empty() => return Some(models),
+            Value::String(next) if cursors.insert(next.clone()) => cursor = Some(next.clone()),
+            _ => return None,
+        }
+        request_id += 1;
+    }
+}
+
 /// Двунаправленный `codex app-server` (JSON-RPC 2.0 over stdio):
 /// стримит текст (`item/agentMessage/delta`), события инструментов и показывает интерактивные
 /// карточки подтверждения `ConsentGate` на `item/commandExecution/requestApproval` и
@@ -3300,9 +3411,7 @@ where
     FE: FnMut(AssistantStreamEvent),
     FC: FnMut(ConsentPrompt) -> bool,
 {
-    let mut cmd = command_for_cli_binary(bin);
-    apply_proxy_env(&mut cmd, cfg);
-    cmd.arg("app-server");
+    let mut cmd = codex_server_command(bin, cfg);
     for dir in &req.add_dirs {
         if dir.is_dir() {
             cmd.args(["--add-dir", &dir.to_string_lossy()]);
@@ -3311,16 +3420,11 @@ where
     if let Some(cwd) = req.cwd.as_ref().filter(|d| d.is_dir()) {
         cmd.current_dir(cwd);
     }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
     run_codex_app_server_cmd(cmd, cfg, req, autonomy, on_event, on_consent)
 }
 
 fn run_codex_app_server_cmd<FE, FC>(
-    mut cmd: Command,
+    cmd: Command,
     cfg: &LlmConfig,
     req: &LlmRequest,
     autonomy: crate::consent::AutonomyMode,
@@ -3331,17 +3435,7 @@ where
     FE: FnMut(AssistantStreamEvent),
     FC: FnMut(ConsentPrompt) -> bool,
 {
-    configure_isolated_process_group(&mut cmd);
-    let mut child = ChildGuard(
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| LlmError::Exec {
-                provider: "codex".into(),
-                message: e.to_string(),
-            })?,
-    );
+    let mut child = spawn_codex_server(cmd, Stdio::piped())?;
     let mut stdin = child.0.stdin.take().ok_or_else(|| LlmError::Exec {
         provider: "codex".into(),
         message: "Не удалось открыть stdin codex app-server".into(),
@@ -3570,18 +3664,7 @@ where
     };
 
     // 1. initialize + initialized
-    send_acp_rpc(
-        &mut stdin,
-        &serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": { "name": "meet", "title": "Meet", "version": "1.0.0" },
-                "capabilities": { "experimentalApi": true }
-            }
-        }),
-    )?;
+    send_acp_rpc(&mut stdin, &codex_initialize())?;
     wait_rpc_id(
         1,
         &mut stdin,
@@ -3591,10 +3674,7 @@ where
         on_event,
         on_consent,
     )?;
-    send_acp_rpc(
-        &mut stdin,
-        &serde_json::json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
-    )?;
+    send_acp_rpc(&mut stdin, &codex_initialized())?;
 
     // 2. thread/start
     let mut thread_params = serde_json::Map::new();
@@ -4834,6 +4914,55 @@ for line in sys.stdin:
         assert_ne!(resolve_proxy_url(Some("system")).as_deref(), Some("system"));
         assert_eq!(resolve_proxy_url(Some("not-a-proxy")), None);
         assert_eq!(resolve_proxy_url(Some("ftp://127.0.0.1:21")), None);
+    }
+
+    #[test]
+    fn codex_catalog_pages_without_starting_a_turn() {
+        let replies = br#"{"id":1,"result":{}}
+{"method":"notice","id":2}
+{"id":42,"error":{"code":1}}
+{"id":2,"result":{"data":[{"id":" next ","displayName":" New Name "},{"id":"x","hidden":true},{"id":" "},{}],"nextCursor":"abc=="}}
+{"id":3,"result":{"data":[{"id":"next"},{"id":"second","displayName":" "}],"nextCursor":null}}"#;
+        let mut input = Vec::new();
+        let models = codex_model_catalog(&mut input, &replies[..]).unwrap();
+        let options: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.label.as_str())).collect();
+        assert_eq!(options, [("next", "New Name"), ("second", "second")]);
+
+        let requests: Vec<serde_json::Value> = input.as_slice().lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        let methods: Vec<_> = requests.iter().map(|r| r["method"].as_str().unwrap()).collect();
+        assert_eq!(methods, ["initialize", "initialized", "model/list", "model/list"]);
+        assert!(requests[1].get("id").is_none());
+        assert_eq!(requests[2]["params"]["includeHidden"], false);
+        assert!(requests[2]["params"]["cursor"].is_null());
+        assert_eq!(requests[3]["params"]["cursor"], "abc==");
+    }
+
+    #[test]
+    fn codex_catalog_rejects_errors_and_incomplete_pages() {
+        let start = r#"{"id":1,"result":{}}
+{"id":2,"result":{"data":[{"id":"first"}],"nextCursor":"again"}}
+"#;
+        for last in [
+            "",
+            r#"{"id":3,"error":{"code":-32601}}"#,
+            r#"{"id":3,"result":{"data":null}}"#,
+            r#"{"id":3,"result":{"data":[],"nextCursor":"again"}}"#,
+        ] {
+            let replies = format!("{start}{last}");
+            assert!(codex_model_catalog(Vec::new(), replies.as_bytes()).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_catalog_times_out_on_unresponsive_server() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("10");
+        let started = Instant::now();
+        assert!(list_codex_models(cmd, Duration::from_millis(100)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

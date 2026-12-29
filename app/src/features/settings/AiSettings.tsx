@@ -11,14 +11,14 @@ import {
 } from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { InfoTip } from "../../components/ui/info-tip";
-import { SelectField } from "../../components/ui/select";
+import { SelectField, type SelectOption } from "../../components/ui/select";
 import { Switch } from "../../components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import { api } from "../../lib/ipc";
 import type { ProviderCheckResult, Settings } from "../../lib/types";
 
 interface Props {
-  settings: Settings;
+  settings: Pick<Settings, "llm" | "assist">;
   onPatch: (patch: Record<string, unknown>) => void;
 }
 
@@ -82,8 +82,12 @@ export function AiSettings({ settings, onPatch }: Props) {
     settings.llm.model,
   ]);
 
+  const isCodex =
+    settings.llm.provider === "codex" ||
+    (settings.llm.provider === "auto" && providers.find((p) => p.available)?.id === "codex");
   const {
-    data: models = [],
+    data: catalog = [],
+    isError: modelsError,
     refetch: refetchModels,
     isFetching: modelsFetching,
   } = useQuery({
@@ -95,8 +99,24 @@ export function AiSettings({ settings, onPatch }: Props) {
       settings.llm.openai_api_key,
     ],
     queryFn: () => api.listLlmModels(settings.llm.provider),
-    staleTime: 30_000,
+    staleTime: isCodex ? 0 : 30_000,
+    // Локальный CLI доступен и без сети. Не оставляем на экране прошлый каталог.
+    networkMode: isCodex ? "always" : "online",
   });
+  const loadingCodex = isCodex && modelsFetching;
+  const models = isCodex && (modelsFetching || modelsError) ? [] : catalog;
+  const modelOptions: SelectOption[] = [
+    { value: "", label: "По умолчанию" },
+    ...models.map((m) => ({ value: m.id, label: m.label })),
+  ];
+  const currentModel = settings.llm.model;
+  if (isCodex && currentModel && !models.some((m) => m.id === currentModel)) {
+    modelOptions.push({
+      value: currentModel,
+      label: `${currentModel} (нет в списке)`,
+      disabled: true,
+    });
+  }
 
   const addExclude = () => {
     const clean = newExclude.trim();
@@ -244,6 +264,7 @@ export function AiSettings({ settings, onPatch }: Props) {
           </span>
           <button
             type="button"
+            disabled={loadingCodex}
             onClick={() => refetchModels()}
             className="flex items-center gap-1 text-[11px] text-muted hover:text-foreground"
           >
@@ -287,28 +308,31 @@ export function AiSettings({ settings, onPatch }: Props) {
             <div>
               <div className="text-xs font-medium">Модель</div>
               <div className="text-[11px] text-muted">
-                {models.length > 0
-                  ? `Доступно моделей: ${models.length}`
-                  : "Если оставить пустым — используется модель по умолчанию"}
+                {loadingCodex
+                  ? "Загружаю модели Codex…"
+                  : models.length > 0
+                    ? `Доступно моделей: ${models.length}`
+                    : isCodex
+                      ? "Список Codex недоступен. Введите ID модели или оставьте поле пустым."
+                      : "Если оставить пустым — используется модель по умолчанию"}
               </div>
             </div>
             {models.length > 0 ? (
               <SelectField
                 aria-label="Модель ИИ"
-                value={settings.llm.model ?? ""}
+                value={currentModel ?? ""}
                 onValueChange={(v) =>
                   onPatch({ llm: { model: v || null } })
                 }
-                options={[
-                  { value: "", label: "По умолчанию" },
-                  ...models.map((m) => ({ value: m.id, label: m.label })),
-                ]}
+                options={modelOptions}
                 className="w-60"
               />
             ) : (
               <input
-                key={`${settings.llm.provider}:${settings.llm.model ?? ""}`}
-                defaultValue={settings.llm.model ?? ""}
+                key={`${settings.llm.provider}:${currentModel ?? ""}`}
+                aria-label="Модель ИИ"
+                disabled={loadingCodex}
+                defaultValue={currentModel ?? ""}
                 onBlur={(e) =>
                   onPatch({ llm: { model: e.target.value.trim() || null } })
                 }
