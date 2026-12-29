@@ -236,5 +236,13 @@ describe("LiveHud E2E interactions", () => {
       expect(mockApi.getLiveChat.mock.calls.length).toBeGreaterThan(chatCallsBefore);
       expect(screen.queryByText("Проверь статус релиза")).not.toBeInTheDocument();
     });
+
+    // Сворачивание из шапки не прерывает запись и сохраняет последний режим.
+    fireEvent.click(screen.getByRole("button", { name: "Свернуть в пилюлю" }));
+    expect(mockApi.setHudMode).toHaveBeenLastCalledWith("pill");
+    expect(mockApi.stopRecording).not.toHaveBeenCalled();
+    expect(mockApi.closeLiveHud).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Развернуть ассистента" }));
+    expect(mockApi.setHudMode).toHaveBeenLastCalledWith("chat");
   });
 });

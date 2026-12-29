@@ -878,15 +878,21 @@ export function LiveHud() {
         <header
           data-tauri-drag-region
           onDoubleClick={() => api.toggleHudMaximize().catch(() => {})}
-          className={`@container flex shrink-0 items-center justify-between gap-1.5 border-b border-separator/70 bg-surface-secondary select-none ${
+          className={`@container flex shrink-0 items-center justify-between gap-1.5 border-b border-separator/70 bg-surface-secondary select-none max-[320px]:px-0.5 ${
             isCompact ? "px-2 py-1.5" : "px-3 py-2"
           }`}
         >
           <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-            <MeetRingMark variant="ring" size={18} recording={isRecording} alt="Meet" />
+            <MeetRingMark
+              variant="ring"
+              size={18}
+              recording={isRecording}
+              alt="Meet"
+              className={yolo && dnd ? "@max-[330px]:hidden" : ""}
+            />
             <span
               className={`whitespace-nowrap text-xs font-semibold ${
-                isRecording ? "shrink-0 font-mono tabular-nums" : "truncate"
+                isRecording ? "shrink-0 font-mono tabular-nums @max-[380px]:text-[11px]" : "truncate"
               }`}
             >
               {isRecording ? (
@@ -927,7 +933,7 @@ export function LiveHud() {
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-0.5">
+          <div className="flex shrink-0 items-center @[380px]:gap-0.5">
             {!isRecording ? (
               <Button
                 size="sm"
@@ -1031,7 +1037,7 @@ export function LiveHud() {
                   }`}
                 >
                   <Zap className={`h-3 w-3 ${yolo ? "fill-current" : ""}`} />
-                  <span>YOLO</span>
+                  <span className="hidden @[480px]:inline">YOLO</span>
                 </Button>
               </TooltipTrigger>
               <TooltipContent side="bottom" className="max-w-xs">
@@ -1072,7 +1078,9 @@ export function LiveHud() {
                   aria-label="Компактный режим HUD"
                   onClick={() => switchMode(mode === "compact" ? "chat" : "compact")}
                   className={`h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground ${
-                    isCompact ? "inline-flex" : "hidden @[390px]:inline-flex"
+                    isCompact
+                      ? yolo || dnd ? "hidden @[310px]:inline-flex" : "inline-flex"
+                      : "hidden @[390px]:inline-flex"
                   }`}
                 >
                   <PanelRightClose className="h-3.5 w-3.5" />
@@ -1119,6 +1127,21 @@ export function LiveHud() {
                 </Button>
               </TooltipTrigger>
               <TooltipContent side="bottom">Профиль, права и частота</TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label="Свернуть в пилюлю"
+                  onClick={() => switchMode("pill")}
+                  className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
+                >
+                  <Minimize2 className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Свернуть в пилюлю</TooltipContent>
             </Tooltip>
 
             <DropdownMenu>
@@ -1189,10 +1212,6 @@ export function LiveHud() {
                 <DropdownMenuItem onSelect={() => switchMode("wide")}>
                   <PanelLeft className="h-3.5 w-3.5 text-muted" />
                   Две колонки (расшифровка и чат)
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => switchMode("pill")}>
-                  <Minimize2 className="h-3.5 w-3.5 text-muted" />
-                  Свернуть в пилюлю
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onSelect={() => api.toggleHudMaximize().catch(() => {})}
