@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { Checkbox } from "../../components/ui/checkbox";
+import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import {
   formatDuration,
@@ -53,6 +54,7 @@ export function SpeakersDrawer({
   const [draftName, setDraftName] = useState("");
   const [saveVoice, setSaveVoice] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
+  const [selfTarget, setSelfTarget] = useState<string | null>(null);
   const [splitTarget, setSplitTarget] = useState<string | null>(null);
 
   const activeJob = useJobsStore((s) => s.jobs[recordingId]);
@@ -132,6 +134,7 @@ export function SpeakersDrawer({
   if (!open) return null;
 
   const speakers = data?.speakers ?? [];
+  const selfSpeaker = speakers.find((spk) => spk.name === selfTarget);
 
   return (
     <aside className="meet-drawer-enter absolute inset-y-0 right-0 z-20 flex h-full w-80 max-w-[85vw] shrink-0 flex-col border-l border-separator/80 bg-surface shadow-2xl xl:static xl:z-auto xl:bg-surface-secondary/35 xl:shadow-none">
@@ -150,7 +153,7 @@ export function SpeakersDrawer({
             <Button
               size="sm"
               variant="ghost"
-              disabled={undoMut.isPending}
+              disabled={undoMut.isPending || renameMut.isPending}
               onClick={() => undoMut.mutate()}
               className="h-7 gap-1 rounded-lg px-2 text-[11px] text-muted hover:text-foreground"
             >
@@ -290,7 +293,7 @@ export function SpeakersDrawer({
                   </div>
                 )}
 
-                <div className="mt-2.5 flex items-center gap-1.5">
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                   <Button
                     size="sm"
                     variant={isFiltered ? "default" : "secondary"}
@@ -310,6 +313,18 @@ export function SpeakersDrawer({
                       ? `Снять фильтр (${spk.segment_count})`
                       : `Показать реплики (${spk.segment_count})`}
                   </Button>
+                  {spk.name !== "Вы" && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      aria-haspopup="dialog"
+                      disabled={renameMut.isPending || undoMut.isPending}
+                      onClick={() => setSelfTarget(spk.name)}
+                      className="text-[11px]"
+                    >
+                      Это я
+                    </Button>
+                  )}
                 </div>
 
                 {/* Подсказки похожих голосов из базы (в 1 клик) */}
@@ -494,6 +509,21 @@ export function SpeakersDrawer({
           </TooltipContent>
         </Tooltip>
       </div>
+
+      {selfSpeaker && (
+        <ConfirmDialog
+          open
+          onOpenChange={(v) => {
+            if (!v) setSelfTarget(null);
+          }}
+          title={`«${selfSpeaker.name}» — это вы?`}
+          description={`Все реплики этого спикера (${selfSpeaker.segment_count}) в этой записи получат подпись «Вы». База голосов не изменится.`}
+          confirmLabel={speakers.some((spk) => spk.name === "Вы") ? "Объединить" : "Сохранить"}
+          onConfirm={() =>
+            renameMut.mutate({ oldName: selfSpeaker.name, newName: "Вы", save: false })
+          }
+        />
+      )}
 
       <SplitSpeakerDialog
         open={splitTarget !== null}
