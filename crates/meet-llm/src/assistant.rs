@@ -551,6 +551,7 @@ where
         message,
         quote,
         attachments,
+        SystemTime::now(),
         |ev| {
             if let AssistantStreamEvent::TextDelta { delta } = ev {
                 on_chunk(&delta);
@@ -571,6 +572,7 @@ pub fn ask_assistant_interactive<FE, FC>(
     message: &str,
     quote: Option<&str>,
     attachments: &[PathBuf],
+    sent_at: SystemTime,
     mut on_event: FE,
     on_consent: FC,
 ) -> Result<(ChatEntry, ChatEntry), LlmError>
@@ -578,7 +580,7 @@ where
     FE: FnMut(AssistantStreamEvent),
     FC: FnMut(ConsentPrompt) -> bool,
 {
-    let now_ts = SystemTime::now()
+    let now_ts = sent_at
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);

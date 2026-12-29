@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowUp, Check, Copy, FileText, Paperclip, Quote, Trash2, X } from "lucide-react";
 import { AssistantReplyMeta } from "../../components/AssistantReplyMeta";
+import { ChatMessageTime } from "../../components/ChatMessageTime";
 import { ConsentCard, LiveToolsList, StoredToolEntry } from "../../components/ChatToolBlocks";
 import { MarkdownView } from "../../components/MarkdownView";
 import { ScrollToBottomButton } from "../../components/ScrollToBottomButton";
@@ -31,6 +32,8 @@ import type {
 interface Props {
   recordingId: string;
   chat: ChatEntry[];
+  meta?: Record<string, unknown>;
+  hasAudio?: boolean;
   fontSize?: number;
   quote: string | null;
   onClearQuote: () => void;
@@ -48,8 +51,9 @@ function fileBasename(p: string): string {
   return parts[parts.length - 1] || p;
 }
 
-export function AssistantTab({ recordingId, chat, fontSize, quote, onClearQuote }: Props) {
+export function AssistantTab({ recordingId, chat, meta, hasAudio, fontSize, quote, onClearQuote }: Props) {
   const chatSize = chatFontSize(fontSize);
+  const playbackId = hasAudio ? recordingId : undefined;
   const qc = useQueryClient();
   const showToast = useUiStore((s) => s.showToast);
   const pendingAssistantPrompt = useUiStore((s) => s.pendingAssistantPrompt);
@@ -65,6 +69,7 @@ export function AssistantTab({ recordingId, chat, fontSize, quote, onClearQuote 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pendingMsg, setPendingMsg] = useState<{
     text: string;
+    at: number;
     quote: string | null;
     attachments: string[];
   } | null>(null);
@@ -328,7 +333,12 @@ export function AssistantTab({ recordingId, chat, fontSize, quote, onClearQuote 
     setLiveTools([]);
     chatScroll.scrollToBottom();
     setConsents([]);
-    setPendingMsg({ text: messageText, quote: activeQuote, attachments: activeAttachments });
+    setPendingMsg({
+      at: Date.now() / 1000,
+      text: messageText,
+      quote: activeQuote,
+      attachments: activeAttachments,
+    });
     askMut.mutate({
       message: messageText,
       quote: activeQuote,
@@ -419,6 +429,7 @@ export function AssistantTab({ recordingId, chat, fontSize, quote, onClearQuote 
                       </div>
                     )}
                     <p className="meet-chat-text whitespace-pre-wrap">{m.text}</p>
+                    <ChatMessageTime entry={m} meta={meta} playbackId={playbackId} />
                   </div>
                 </div>
               );
@@ -434,6 +445,7 @@ export function AssistantTab({ recordingId, chat, fontSize, quote, onClearQuote 
                       : "meet-chat-text text-foreground/95"
                   }
                 />
+                <ChatMessageTime entry={m} meta={meta} playbackId={playbackId} />
                 <div className="flex min-w-0 items-center gap-2 pt-0.5">
                   <AssistantReplyMeta entry={m} />
                   <Tooltip>
@@ -463,7 +475,9 @@ export function AssistantTab({ recordingId, chat, fontSize, quote, onClearQuote 
             );
           })}
 
-          {pendingMsg && (
+          {pendingMsg && !visibleMessages.some((m) =>
+            m.kind === "user" && m.after_meeting && m.text === pendingMsg.text && (m.at ?? 0) >= pendingMsg.at
+          ) && (
             <div className="meet-msg-in flex justify-end">
               <div className="max-w-[82%] space-y-1.5 rounded-2xl border border-border/60 bg-surface-secondary/80 px-4 py-2.5 leading-relaxed text-foreground">
                 {pendingMsg.quote && (
@@ -486,6 +500,7 @@ export function AssistantTab({ recordingId, chat, fontSize, quote, onClearQuote 
                   </div>
                 )}
                 <p className="meet-chat-text whitespace-pre-wrap">{pendingMsg.text}</p>
+                <ChatMessageTime entry={{ kind: "user", at: pendingMsg.at, after_meeting: true }} />
               </div>
             </div>
           )}

@@ -33,6 +33,7 @@ import {
   Zap,
 } from "lucide-react";
 import { AssistantReplyMeta } from "../components/AssistantReplyMeta";
+import { ChatMessageTime } from "../components/ChatMessageTime";
 import { ConsentCard, LiveToolsList, StoredToolEntry } from "../components/ChatToolBlocks";
 import { MarkdownView } from "../components/MarkdownView";
 import { ScrollToBottomButton } from "../components/ScrollToBottomButton";
@@ -1742,6 +1743,7 @@ export function LiveHud() {
                                   </div>
                                 )}
                                 <p className="meet-chat-text whitespace-pre-wrap">{m.text}</p>
+                                <ChatMessageTime entry={m} />
                               </div>
                             </div>
                           );
@@ -1764,6 +1766,7 @@ export function LiveHud() {
                               </div>
                             )}
                             <MarkdownView content={m.text ?? ""} className="meet-chat-text text-foreground/95" />
+                            <ChatMessageTime entry={m} />
                             <AssistantReplyMeta entry={m} />
                             {msgButtons.length > 0 && (
                               <div className="flex flex-wrap gap-1.5 pt-0.5">
@@ -1878,6 +1881,7 @@ export function LiveHud() {
                         <div className="flex justify-end">
                           <div className="max-w-[85%] rounded-2xl border border-border/60 bg-surface-secondary/85 px-3 py-2 text-xs leading-relaxed text-foreground">
                             <p className="meet-chat-text whitespace-pre-wrap">{pendingUserMsg.text}</p>
+                            <ChatMessageTime entry={pendingUserMsg} />
                           </div>
                         </div>
                       )}

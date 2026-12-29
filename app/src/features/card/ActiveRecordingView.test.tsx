@@ -46,6 +46,7 @@ const MOCK_CHAT: ChatEntry[] = [
     kind: "user",
     text: "Ассистент, проверь SMDEV-42",
     at: 1700000000,
+    audio_at_s: 9.8,
     seq: 1,
     after_meeting: false,
     via: "voice",
@@ -55,6 +56,7 @@ const MOCK_CHAT: ChatEntry[] = [
     kind: "assistant",
     text: "Задача SMDEV-42 сейчас в работе у Ильи.",
     at: 1700000002,
+    audio_at_s: 11.9,
     seq: 2,
     after_meeting: false,
     model: "chat-model",
@@ -162,6 +164,10 @@ describe("ActiveRecordingView", () => {
       ).toBeGreaterThan(0);
     });
 
+    expect(screen.getAllByTitle("Время отправки (местное)")).toHaveLength(2);
+    expect(screen.getByTitle("Позиция в записи: 00:09")).toHaveTextContent("00:09");
+    expect(screen.getByTitle("Позиция в записи: 00:11")).toHaveTextContent("00:11");
+    expect(screen.queryByRole("button", { name: /Перейти к моменту/ })).toBeNull();
     expect(screen.getByTitle("Запрошено: chat-model")).toHaveTextContent("Запрос: chat-model · 3,2 с");
     expect(screen.getByText("Голосом")).toBeInTheDocument();
     expect(screen.getByText("Ассистент, проверь SMDEV-42")).toBeInTheDocument();

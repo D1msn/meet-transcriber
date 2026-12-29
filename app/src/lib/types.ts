@@ -88,6 +88,8 @@ export interface ChatEntry {
   kind: string;
   text: string | null;
   at: number | null;
+  /** Позиция по сэмплам записи при отправке, в секундах. */
+  audio_at_s?: number | null;
   seq: number | null;
   after_meeting: boolean;
   status?: string;

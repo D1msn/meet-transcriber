@@ -16,7 +16,7 @@ use meet_core::{AgendaItem, AppPaths, ChatEntry, Settings, SlideCapture, Speaker
 use meet_llm::{
     append_chat_entry, apply_agenda_updates, check_live_agenda, clear_chat,
     is_voice_addressing_assistant, is_voice_asking_to_see_screen, load_chat, match_voice_button,
-    run_participant_turn_with_user_cb, update_live_summary, AssistantStreamEvent, LiveSummaryState,
+    run_participant_turn_with_entries, update_live_summary, AssistantStreamEvent, LiveSummaryState,
     LiveTranscriptLine, LlmConfig, ParticipantInput,
 };
 use meet_ml::asr::AsrEngine;
@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -40,6 +40,37 @@ pub struct LiveSegment {
     pub speaker: String,
     pub text: String,
     pub track: String,
+}
+
+/// Захватываем при приёме IPC, до spawn_blocking и очереди live_turn_lock.
+pub struct ChatStamp {
+    sent_at: SystemTime,
+    audio_at_s: Option<f64>,
+    generation: u64,
+    recording: Option<PathBuf>,
+    started_at: Option<String>,
+}
+
+impl ChatStamp {
+    fn stamp_entry(&self, entry: &mut ChatEntry, same_session: bool, reply_position: Option<f64>) {
+        let position = if entry.kind == "user" {
+            entry.at = self
+                .sent_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs_f64());
+            self.audio_at_s
+        } else if same_session {
+            reply_position
+        } else {
+            entry.after_meeting = true;
+            None
+        };
+        // Явный null исключает восстановление по часам для новых сообщений без аудио.
+        entry
+            .extra
+            .insert("audio_at_s".into(), serde_json::json!(position));
+    }
 }
 
 pub struct RecorderManager {
@@ -64,6 +95,7 @@ pub struct RecorderManager {
     live_summary_seen: Arc<Mutex<usize>>,
     live_last_seg_at: Arc<Mutex<Option<Instant>>>,
     live_turn_lock: Arc<Mutex<()>>,
+    chat_finalize: Mutex<()>,
     live_summary_lock: Arc<Mutex<()>>,
     live_slides: Arc<Mutex<Vec<SlideCapture>>>,
     live_slides_temp_dir: Arc<Mutex<Option<PathBuf>>>,
@@ -112,6 +144,7 @@ impl RecorderManager {
             live_summary_seen: Arc::new(Mutex::new(0)),
             live_last_seg_at: Arc::new(Mutex::new(None)),
             live_turn_lock: Arc::new(Mutex::new(())),
+            chat_finalize: Mutex::new(()),
             live_summary_lock: Arc::new(Mutex::new(())),
             live_slides: Arc::new(Mutex::new(Vec::new())),
             live_slides_temp_dir: Arc::new(Mutex::new(None)),
@@ -422,7 +455,12 @@ impl RecorderManager {
                         if let Ok(_guard) = this.live_turn_lock.try_lock() {
                             last_turn_at = Instant::now();
                             this.emit_event("live:proactive_thinking", &true);
-                            let res = this.execute_participant_turn_locked(input);
+                            let res = this.chat_stamp().and_then(|sent| {
+                                if sent.recording.is_none() || sent.generation != cur_gen {
+                                    return Ok(Vec::new());
+                                }
+                                this.execute_participant_turn_locked(input, &sent)
+                            });
                             this.emit_event("live:proactive_thinking", &false);
                             match res {
                                 Ok(entries) => {
@@ -1087,17 +1125,86 @@ impl RecorderManager {
         self.emit_event("library:updated", &id);
     }
 
+    pub fn chat_stamp(&self) -> Result<ChatStamp, String> {
+        let session = self.session.lock().map_err(|_| "Mutex poisoned")?;
+        let active = session.as_ref();
+        Ok(ChatStamp {
+            sent_at: SystemTime::now(),
+            audio_at_s: active.and_then(RecordingSession::audio_position_s),
+            generation: self.session_gen.load(Ordering::SeqCst),
+            recording: active.map(|s| s.folder().to_path_buf()),
+            started_at: active.map(|s| s.started_at_utc().to_rfc3339()),
+        })
+    }
+
+    // Не держим session во время работы модели. При каждой записи заново выбираем
+    // память или файл: пользователь мог сохранить временную встречу, пока ждал.
+    fn save_live_entry(
+        &self,
+        sent: &ChatStamp,
+        entry: &mut ChatEntry,
+    ) -> Result<(), meet_llm::LlmError> {
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| std::io::Error::other("Mutex poisoned"))?;
+        let active = session.as_ref();
+        let same = sent.generation == self.session_gen.load(Ordering::SeqCst)
+            && sent.recording.as_deref() == active.map(RecordingSession::folder);
+        let reply_position = if same && entry.kind != "user" {
+            active.and_then(RecordingSession::audio_position_s)
+        } else {
+            None
+        };
+        sent.stamp_entry(entry, same, reply_position);
+        if !same {
+            // Поздний ответ — только в уже сохранённую встречу, не в следующий чат.
+            drop(session);
+            if let Some(dir) = &sent.recording {
+                // Остановка ещё может дописывать meta.json. Папку после удаления
+                // могут использовать снова — проверяем и точное время начала.
+                let _stop = self
+                    .chat_finalize
+                    .lock()
+                    .map_err(|_| std::io::Error::other("Mutex poisoned"))?;
+                let meta = meet_store::reader::read_meta(dir);
+                if sent.started_at.is_some()
+                    && meta.extra.get("started_at").and_then(|v| v.as_str())
+                        == sent.started_at.as_deref()
+                {
+                    append_chat_entry(dir, entry)?;
+                    if let Some(id) = dir.file_name().and_then(|s| s.to_str()) {
+                        self.notify_library_updated(id);
+                    }
+                }
+            }
+        } else if let Some(s) = active.filter(|s| !s.is_temporary()) {
+            append_chat_entry(s.folder(), entry)?;
+        } else {
+            let mut mem = self
+                .live_chat_mem
+                .lock()
+                .map_err(|_| std::io::Error::other("Mutex poisoned"))?;
+            mem.push(entry.clone());
+        }
+        Ok(())
+    }
+
     pub fn ask_live_assistant(
         &self,
         message: String,
         attachments: Vec<String>,
+        sent: ChatStamp,
     ) -> Result<ChatEntry, String> {
         // Локальные команды чата Meet (`/help`, `/mcp`, `/model`) выполняются мгновенно без вызова LLM (как в 0.6.8)
         if attachments.is_empty() {
             let folder = self.active_folder();
-            if let Some(local_reply) =
-                self.handle_local_slash_for_folder(folder.as_deref(), &message, false)?
-            {
+            if let Some(local_reply) = self.handle_local_slash_for_folder(
+                folder.as_deref(),
+                &message,
+                sent.sent_at,
+                Some(&sent),
+            )? {
                 return Ok(local_reply);
             }
         }
@@ -1107,10 +1214,13 @@ impl RecorderManager {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .collect();
-        let entries = self.execute_participant_turn(ParticipantInput::UserMessage {
-            text: message,
-            attachments: att_paths,
-        })?;
+        let entries = self.execute_participant_turn(
+            ParticipantInput::UserMessage {
+                text: message,
+                attachments: att_paths,
+            },
+            &sent,
+        )?;
         Ok(entries.into_iter().last().unwrap_or_else(|| ChatEntry {
             id: Uuid::new_v4().to_string(),
             kind: "assistant".into(),
@@ -1126,7 +1236,8 @@ impl RecorderManager {
         &self,
         folder: Option<&std::path::Path>,
         raw_msg: &str,
-        after_meeting: bool,
+        sent_at: SystemTime,
+        live: Option<&ChatStamp>,
     ) -> Result<Option<ChatEntry>, String> {
         let trimmed = raw_msg.trim();
         let Some(rest) = trimmed.strip_prefix('/') else {
@@ -1255,6 +1366,7 @@ impl RecorderManager {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
+        let after_meeting = live.is_none();
         let existing_chat = folder.map(load_chat).unwrap_or_else(|| self.live_chat());
         let next_seq = existing_chat
             .iter()
@@ -1262,16 +1374,19 @@ impl RecorderManager {
             .max()
             .unwrap_or(0)
             + 1;
-        let user_entry = ChatEntry {
+        let mut user_entry = ChatEntry {
             id: Uuid::new_v4().to_string(),
             kind: "user".into(),
             text: Some(trimmed.to_string()),
-            at: Some(now_ts),
+            at: sent_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs_f64()),
             seq: Some(next_seq),
             after_meeting,
             extra: Default::default(),
         };
-        let assistant_entry = ChatEntry {
+        let mut assistant_entry = ChatEntry {
             id: Uuid::new_v4().to_string(),
             kind: "assistant".into(),
             text: Some(reply_text),
@@ -1280,24 +1395,27 @@ impl RecorderManager {
             after_meeting,
             extra: Default::default(),
         };
-        if let Some(dir) = folder {
-            let _ = append_chat_entry(dir, &user_entry);
-            let _ = append_chat_entry(dir, &assistant_entry);
-        } else if let Ok(mut mem) = self.live_chat_mem.lock() {
-            mem.push(user_entry);
-            mem.push(assistant_entry.clone());
-        }
-        if !after_meeting {
+        if let Some(sent) = live {
+            self.save_live_entry(sent, &mut user_entry)
+                .map_err(|e| e.to_string())?;
+            self.save_live_entry(sent, &mut assistant_entry)
+                .map_err(|e| e.to_string())?;
             self.emit_event("live:chat_updated", &true);
+        } else if let Some(dir) = folder {
+            append_chat_entry(dir, &user_entry).map_err(|e| e.to_string())?;
+            append_chat_entry(dir, &assistant_entry).map_err(|e| e.to_string())?;
         }
         Ok(Some(assistant_entry))
     }
 
-    pub fn click_live_button(&self, label: String) -> Result<ChatEntry, String> {
-        let entries = self.execute_participant_turn(ParticipantInput::ButtonClick {
-            label,
-            via_voice: false,
-        })?;
+    pub fn click_live_button(&self, label: String, sent: ChatStamp) -> Result<ChatEntry, String> {
+        let entries = self.execute_participant_turn(
+            ParticipantInput::ButtonClick {
+                label,
+                via_voice: false,
+            },
+            &sent,
+        )?;
         Ok(entries.into_iter().last().unwrap_or_else(|| ChatEntry {
             id: Uuid::new_v4().to_string(),
             kind: "assistant".into(),
@@ -1441,11 +1559,14 @@ impl RecorderManager {
             return Ok(None);
         }
 
-        let entries = self.execute_participant_turn(ParticipantInput::Reaction {
-            target_id,
-            target_text,
-            kind: norm_kind,
-        })?;
+        let entries = self.execute_participant_turn(
+            ParticipantInput::Reaction {
+                target_id,
+                target_text,
+                kind: norm_kind,
+            },
+            &self.chat_stamp()?,
+        )?;
         Ok(entries.into_iter().last())
     }
 
@@ -1495,20 +1616,36 @@ impl RecorderManager {
         Ok(next_state)
     }
 
-    fn execute_participant_turn(&self, input: ParticipantInput) -> Result<Vec<ChatEntry>, String> {
+    fn execute_participant_turn(
+        &self,
+        input: ParticipantInput,
+        sent: &ChatStamp,
+    ) -> Result<Vec<ChatEntry>, String> {
         let _turn_guard = self
             .live_turn_lock
             .lock()
             .map_err(|_| "Mutex poisoned".to_string())?;
-        self.execute_participant_turn_locked(input)
+        self.execute_participant_turn_locked(input, sent)
     }
 
     fn execute_participant_turn_locked(
         &self,
         input: ParticipantInput,
+        sent: &ChatStamp,
     ) -> Result<Vec<ChatEntry>, String> {
         let is_proactive = matches!(input, ParticipantInput::Proactive);
-        let folder = self.active_folder();
+        let folder = {
+            let guard = self.session.lock().map_err(|_| "Mutex poisoned")?;
+            let active = guard.as_ref();
+            if sent.generation != self.session_gen.load(Ordering::SeqCst)
+                || sent.recording.as_deref() != active.map(RecordingSession::folder)
+            {
+                return Err("Запись уже завершена".into());
+            }
+            active
+                .filter(|s| !s.is_temporary())
+                .map(|s| s.folder().to_path_buf())
+        };
         let segs = self.live_segments();
         let seen = self
             .live_agent_seen
@@ -1563,8 +1700,7 @@ impl RecorderManager {
             Vec::new()
         };
 
-        let mut user_emitted_early = false;
-        let (_user_entry, assistant_entries) = run_participant_turn_with_user_cb(
+        let (_, assistant_entries) = run_participant_turn_with_entries(
             folder.as_deref(),
             &mem_history,
             earlier_lines,
@@ -1577,14 +1713,12 @@ impl RecorderManager {
             &owner_name,
             &kb_exclude,
             input,
-            |u| {
-                user_emitted_early = true;
-                if folder.is_none() {
-                    if let Ok(mut mem) = self.live_chat_mem.lock() {
-                        mem.push(u.clone());
-                    }
+            |entry| {
+                self.save_live_entry(sent, entry)?;
+                if entry.kind == "user" {
+                    self.emit_event("live:user_message", &*entry);
                 }
-                self.emit_event("live:user_message", u);
+                Ok(())
             },
             |ev| match ev {
                 AssistantStreamEvent::TextDelta { delta } => {
@@ -1630,22 +1764,13 @@ impl RecorderManager {
         )
         .map_err(|e| e.to_string())?;
 
+        if sent.generation != self.session_gen.load(Ordering::SeqCst) {
+            return Ok(assistant_entries);
+        }
         if let Ok(mut g) = self.live_agent_seen.lock() {
             *g = (*g).max(segs.len());
         }
 
-        if folder.is_none() {
-            if let Ok(mut mem) = self.live_chat_mem.lock() {
-                if !user_emitted_early {
-                    if let Some(u) = _user_entry {
-                        mem.push(u);
-                    }
-                }
-                for a in &assistant_entries {
-                    mem.push(a.clone());
-                }
-            }
-        }
         if !assistant_entries.is_empty() || !is_proactive {
             self.emit_event("live:chat_updated", &true);
         }
@@ -1655,7 +1780,7 @@ impl RecorderManager {
     fn active_folder(&self) -> Option<PathBuf> {
         self.session.lock().ok().and_then(|g| {
             g.as_ref().and_then(|s| {
-                if s.snapshot().temporary {
+                if s.is_temporary() {
                     None
                 } else {
                     Some(s.folder().to_path_buf())
@@ -1761,6 +1886,16 @@ impl RecorderManager {
             *g = 0;
         }
 
+        // Чат до старта переносим до публикации сессии, не затирая первые
+        // сообщения временной встречи, которые тоже живут в памяти.
+        if let Ok(mut g) = self.live_chat_mem.lock() {
+            if let Some(ref dir) = session_folder {
+                for entry in g.iter() {
+                    let _ = append_chat_entry(dir, entry);
+                }
+            }
+            g.clear();
+        }
         *guard = Some(session);
         self.session_gen.fetch_add(1, Ordering::SeqCst);
         drop(guard);
@@ -1781,14 +1916,6 @@ impl RecorderManager {
             .unwrap_or(false);
         self.live_auto_slides
             .store(default_auto_slides, Ordering::SeqCst);
-        if let Ok(mut g) = self.live_chat_mem.lock() {
-            if let Some(ref dir) = session_folder {
-                for entry in g.iter() {
-                    let _ = append_chat_entry(dir, entry);
-                }
-            }
-            g.clear();
-        }
         if let Ok(mut slot) = self.active_pcm_tap.lock() {
             *slot = Some(Arc::clone(&pcm_tap));
         }
@@ -2089,15 +2216,15 @@ impl RecorderManager {
             let Some(ref session) = *guard else {
                 return Err("Сейчас запись не ведётся".into());
             };
-            session.keep_as_regular();
-            session.folder().to_path_buf()
-        };
-        if let Ok(mut mem) = self.live_chat_mem.lock() {
+            let folder = session.folder().to_path_buf();
+            let mut mem = self.live_chat_mem.lock().map_err(|_| "Mutex poisoned")?;
             for entry in mem.iter() {
-                let _ = append_chat_entry(&folder, entry);
+                append_chat_entry(&folder, entry).map_err(|e| e.to_string())?;
             }
             mem.clear();
-        }
+            session.keep_as_regular();
+            folder
+        };
         // Переносим слайды из временной папки в постоянную папку записи
         if let Ok(mut tmp_slot) = self.live_slides_temp_dir.lock() {
             if let Some(tmp_dir) = tmp_slot.take() {
@@ -2152,17 +2279,26 @@ impl RecorderManager {
         if let Ok(mut slot) = self.active_pcm_tap.lock() {
             *slot = None;
         }
+        let finalizing = self.chat_finalize.lock().map_err(|_| "Mutex poisoned")?;
         let session = {
             let mut guard = self
                 .session
                 .lock()
                 .map_err(|_| "Mutex poisoned".to_string())?;
-            guard
+            let session = guard
                 .take()
-                .ok_or_else(|| "Сейчас запись не ведётся".to_string())?
+                .ok_or_else(|| "Сейчас запись не ведётся".to_string())?;
+            if session.is_temporary() {
+                // Не переносим чат отброшенной встречи в следующую запись.
+                if let Ok(mut mem) = self.live_chat_mem.lock() {
+                    mem.clear();
+                }
+            }
+            session
         };
 
         let finished = session.stop(discard).map_err(|e| e.to_string())?;
+        drop(finalizing);
         if !from_watcher {
             if let Ok(g) = self.watcher.lock() {
                 if let Some(ref w) = *g {
@@ -2617,6 +2753,32 @@ fn maybe_trigger_speaker_briefing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_question_and_delayed_reply_keep_independent_times() {
+        let sent = ChatStamp {
+            sent_at: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+            audio_at_s: Some(12.25),
+            generation: 1,
+            recording: None,
+            started_at: None,
+        };
+        let mut user: ChatEntry = serde_json::from_str(r#"{"kind":"user","at":110}"#).unwrap();
+        sent.stamp_entry(&mut user, true, None);
+        assert_eq!(user.at, Some(100.0));
+        assert_eq!(user.extra["audio_at_s"], 12.25);
+
+        let mut reply: ChatEntry = serde_json::from_str(
+            r#"{"kind":"assistant","at":115,"elapsed_ms":5000,"proactive":true}"#,
+        )
+        .unwrap();
+        sent.stamp_entry(&mut reply, true, Some(27.5));
+        assert_eq!(reply.at, Some(115.0));
+        assert_eq!(reply.extra["audio_at_s"], 27.5);
+        assert_eq!(reply.extra["elapsed_ms"], 5000);
+        sent.stamp_entry(&mut reply, false, Some(1.0));
+        assert!(reply.after_meeting && reply.extra["audio_at_s"].is_null());
+    }
 
     #[test]
     fn adaptive_cut_prefers_natural_pause_and_waits_when_continuous() {

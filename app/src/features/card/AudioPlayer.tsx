@@ -204,14 +204,15 @@ export function AudioPlayer({
   }, [durationFallback]);
 
   useEffect(() => {
-    return playClock.onSeek((sec) => {
+    return playClock.onSeek(() => {
       const el = audioRef.current;
       if (!el) return;
       if (el.readyState >= 1) {
+        const sec = playClock.consumeSeek(recordingId);
+        if (sec === null) return;
         const clamped = Math.max(0, sec);
         el.currentTime = clamped;
         playClock.setTime(clamped);
-        playClock.consumeSeek(recordingId);
         if (el.paused) {
           el.play().catch(() => {});
         }
@@ -520,6 +521,7 @@ export function AudioPlayer({
           el.muted = muted;
           el.volume = volume;
           const pendingSeek = playClock.consumeSeek(recordingId);
+          if (pendingSeek !== null) pendingRestoreRef.current = null;
           if (pendingRestoreRef.current) {
             const { time, resume } = pendingRestoreRef.current;
             pendingRestoreRef.current = null;

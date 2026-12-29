@@ -26,6 +26,7 @@ import {
   Zap,
 } from "lucide-react";
 import { AssistantReplyMeta } from "../../components/AssistantReplyMeta";
+import { ChatMessageTime } from "../../components/ChatMessageTime";
 import { ConsentCard, LiveToolsList, StoredToolEntry } from "../../components/ChatToolBlocks";
 import { MarkdownView } from "../../components/MarkdownView";
 import { MeetRingMark } from "../../components/MeetRingMark";
@@ -783,6 +784,7 @@ export function ActiveRecordingView({
                     </div>
                   )}
                   <div className="meet-chat-text whitespace-pre-wrap">{entry.text}</div>
+                  <ChatMessageTime entry={entry} />
                 </div>
               </div>
             );
@@ -804,6 +806,7 @@ export function ActiveRecordingView({
                 </div>
               )}
               <MarkdownView content={entry.text ?? ""} className="meet-chat-text" />
+              <ChatMessageTime entry={entry} />
               <AssistantReplyMeta entry={entry} />
 
               {buttons.length > 0 && (
@@ -886,6 +889,7 @@ export function ActiveRecordingView({
             <div className="flex justify-end">
               <div className="max-w-[85%] rounded-2xl bg-accent px-3.5 py-2 text-xs leading-relaxed text-accent-foreground">
                 <p className="meet-chat-text whitespace-pre-wrap">{pendingUserMsg.text}</p>
+                <ChatMessageTime entry={pendingUserMsg} />
               </div>
             </div>
           )}

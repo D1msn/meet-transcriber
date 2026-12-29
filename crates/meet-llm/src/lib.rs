@@ -20,7 +20,7 @@ pub use participant::{
     apply_agenda_updates, build_participant_system, check_live_agenda,
     extract_streaming_say_preview, is_voice_addressing_assistant, is_voice_asking_to_see_screen,
     match_voice_button, parse_agenda_updates, parse_participant_reply, run_participant_turn,
-    run_participant_turn_with_user_cb, update_live_summary, AgendaUpdate, LiveSummaryItem,
+    run_participant_turn_with_entries, update_live_summary, AgendaUpdate, LiveSummaryItem,
     LiveSummaryState, LiveSummaryTask, LiveTranscriptLine, ParticipantAction, ParticipantInput,
 };
 pub use slash::{

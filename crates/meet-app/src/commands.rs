@@ -618,6 +618,7 @@ pub async fn ask_assistant(
     quote: Option<String>,
     attachments: Option<Vec<String>>,
 ) -> Result<ChatEntry, String> {
+    let sent_at = std::time::SystemTime::now();
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
     let att_paths: Vec<PathBuf> = attachments
         .unwrap_or_default()
@@ -629,7 +630,7 @@ pub async fn ask_assistant(
     if att_paths.is_empty() && quote.as_deref().map(str::trim).unwrap_or("").is_empty() {
         if let Some(local_reply) = state
             .recorder
-            .handle_local_slash_for_folder(Some(&folder), &message, true)?
+            .handle_local_slash_for_folder(Some(&folder), &message, sent_at, None)?
         {
             let _ = state.store.reindex_id(&id);
             let _ = app.emit("library:updated", &id);
@@ -662,6 +663,7 @@ pub async fn ask_assistant(
             &message,
             quote.as_deref(),
             &att_paths,
+            sent_at,
             |ev| match ev {
                 AssistantStreamEvent::TextDelta { delta } => {
                     let _ = app_for_stream.emit(
@@ -1133,8 +1135,9 @@ pub async fn ask_live_assistant(
     attachments: Option<Vec<String>>,
 ) -> Result<ChatEntry, String> {
     let recorder = state.recorder.clone();
+    let sent = recorder.chat_stamp()?;
     let att = attachments.unwrap_or_default();
-    tokio::task::spawn_blocking(move || recorder.ask_live_assistant(message, att))
+    tokio::task::spawn_blocking(move || recorder.ask_live_assistant(message, att, sent))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1145,7 +1148,8 @@ pub async fn click_live_button(
     label: String,
 ) -> Result<ChatEntry, String> {
     let recorder = state.recorder.clone();
-    tokio::task::spawn_blocking(move || recorder.click_live_button(label))
+    let sent = recorder.chat_stamp()?;
+    tokio::task::spawn_blocking(move || recorder.click_live_button(label, sent))
         .await
         .map_err(|e| e.to_string())?
 }

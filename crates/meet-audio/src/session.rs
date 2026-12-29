@@ -431,6 +431,22 @@ impl RecordingSession {
         &self.folder
     }
 
+    pub fn started_at_utc(&self) -> DateTime<Utc> {
+        self.started_at_utc
+    }
+
+    /// По той же шкале, что и итоговый файл в `stop`: сэмплы, включая буфер
+    /// кодека, но без вырезанного сна ОС. `snapshot.elapsed_s` — часы, не аудио.
+    pub fn audio_position_s(&self) -> Option<f64> {
+        [&self.mic_state, &self.sys_state]
+            .into_iter()
+            .filter_map(|track| {
+                let state = track.lock().ok()?;
+                state.writer.as_ref().map(OpusTrackWriter::duration_s)
+            })
+            .reduce(f64::max)
+    }
+
     pub fn pcm_tap(&self) -> Arc<PcmTap> {
         Arc::clone(&self.pcm_tap)
     }

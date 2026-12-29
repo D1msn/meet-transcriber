@@ -474,7 +474,7 @@ where
     FE: FnMut(AssistantStreamEvent),
     FC: FnMut(ConsentPrompt) -> bool,
 {
-    run_participant_turn_with_user_cb(
+    run_participant_turn_with_entries(
         folder,
         memory_history,
         earlier_lines,
@@ -487,16 +487,21 @@ where
         owner_name,
         kb_exclude,
         input,
-        |_| {},
+        |entry| {
+            if let Some(dir) = folder {
+                append_chat_entry(dir, entry)?;
+            }
+            Ok(())
+        },
         on_event,
         on_consent,
     )
 }
 
-/// То же, что [`run_participant_turn`], но дополнительно вызывает `on_user_entry` сразу после
-/// создания и записи сообщения пользователя — до чтения базы знаний Obsidian и вызова модели.
+/// `save_entry` проставляет метки и сохраняет запись до публикации:
+/// вопрос — до подготовки контекста и вызова модели, ответы — по готовности.
 #[allow(clippy::too_many_arguments)]
-pub fn run_participant_turn_with_user_cb<FU, FE, FC>(
+pub fn run_participant_turn_with_entries<FU, FE, FC>(
     folder: Option<&Path>,
     memory_history: &[ChatEntry],
     earlier_lines: &[LiveTranscriptLine],
@@ -509,12 +514,12 @@ pub fn run_participant_turn_with_user_cb<FU, FE, FC>(
     owner_name: &str,
     kb_exclude: &[String],
     input: ParticipantInput,
-    mut on_user_entry: FU,
+    mut save_entry: FU,
     mut on_event: FE,
     on_consent: FC,
 ) -> Result<(Option<ChatEntry>, Vec<ChatEntry>), LlmError>
 where
-    FU: FnMut(&ChatEntry),
+    FU: FnMut(&mut ChatEntry) -> Result<(), LlmError>,
     FE: FnMut(AssistantStreamEvent),
     FC: FnMut(ConsentPrompt) -> bool,
 {
@@ -529,7 +534,7 @@ where
     let profile = normalize_profile(profile_raw);
 
     // Записываем сообщение пользователя (для UserMessage и ButtonClick; Proactive и Reaction — не пишут user-пузырь)
-    let user_entry = match &input {
+    let mut user_entry = match &input {
         ParticipantInput::UserMessage { text, attachments } => {
             let mut extra = Map::new();
             extra.insert("v".into(), serde_json::json!(1));
@@ -551,9 +556,6 @@ where
                 extra,
             };
             next_seq += 1;
-            if let Some(dir) = folder {
-                let _ = append_chat_entry(dir, &entry);
-            }
             Some(entry)
         }
         ParticipantInput::VoiceRequest { text, attachments } => {
@@ -578,9 +580,6 @@ where
                 extra,
             };
             next_seq += 1;
-            if let Some(dir) = folder {
-                let _ = append_chat_entry(dir, &entry);
-            }
             Some(entry)
         }
         ParticipantInput::ButtonClick { label, via_voice } => {
@@ -601,16 +600,13 @@ where
                 extra,
             };
             next_seq += 1;
-            if let Some(dir) = folder {
-                let _ = append_chat_entry(dir, &entry);
-            }
             Some(entry)
         }
         ParticipantInput::Proactive | ParticipantInput::Reaction { .. } => None,
     };
 
-    if let Some(ref entry) = user_entry {
-        on_user_entry(entry);
+    if let Some(ref mut entry) = user_entry {
+        save_entry(entry)?;
     }
 
     // Проактивный ход всегда строго readonly (никогда не меняет файлы и не запускает команды).
@@ -806,7 +802,7 @@ where
             if let Some(exp) = explains {
                 extra.insert("explains".into(), serde_json::json!(exp));
             }
-            let entry = ChatEntry {
+            let mut entry = ChatEntry {
                 id: Uuid::new_v4().to_string(),
                 kind: "assistant".into(),
                 text: Some(text),
@@ -816,9 +812,7 @@ where
                 extra,
             };
             next_seq += 1;
-            if let Some(dir) = folder {
-                let _ = append_chat_entry(dir, &entry);
-            }
+            save_entry(&mut entry)?;
             entries.push(entry);
         }
     }

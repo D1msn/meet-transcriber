@@ -100,11 +100,14 @@ describe("LiveHud E2E interactions", () => {
       { id: "s1", start: 12, end: 16, speaker: "Илья", text: "Проверь SMDEV-123 по ClickHouse", track: "sys" },
     ]);
     mockApi.getLiveChat.mockResolvedValue([
+      { id: "u1", kind: "user", text: "Заметка", at: 80, audio_at_s: 0, after_meeting: false },
       {
         id: "m1",
         kind: "assistant",
         text: "Прозвучал тикет SMDEV-123 — проверить в Jira?",
         at: 100,
+        proactive: true,
+        audio_at_s: 20.25,
         seq: 1,
         after_meeting: false,
         provider: "openai",
@@ -171,6 +174,10 @@ describe("LiveHud E2E interactions", () => {
 
     // 1. Закреплённое проактивное сообщение и его кнопки
     expect(await screen.findByText("Вопрос к вам")).toBeInTheDocument();
+    expect(screen.getAllByTitle("Время отправки (местное)")).toHaveLength(2);
+    expect(screen.getByTitle("Позиция в записи: 00:00")).toBeInTheDocument();
+    expect(screen.getByTitle("Позиция в записи: 00:20")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Перейти к моменту/ })).toBeNull();
     expect(screen.getByTitle(/Модель в ответе: live-model/)).toHaveTextContent("live-model · 1,0 с");
     const btnCheck = screen.getByRole("button", { name: "Да, проверь" });
     fireEvent.click(btnCheck);
@@ -219,6 +226,7 @@ describe("LiveHud E2E interactions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Компактный режим HUD" }));
     expect(localStorage.getItem("meet.hud.mode")).toBe("compact");
     expect(mockApi.setHudMode).toHaveBeenCalledWith("compact");
+    expect(screen.getByTitle("Позиция в записи: 00:20")).toBeInTheDocument();
 
     // 9. Переключение в режим двух колонок и обратно запоминается (Issue #10)
     fireEvent.click(screen.getByRole("button", { name: "Две колонки (расшифровка и чат)" }));
@@ -235,6 +243,7 @@ describe("LiveHud E2E interactions", () => {
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(await screen.findByText("Проверь статус релиза")).toBeInTheDocument();
     expect(mockApi.askLiveAssistant).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByTitle("Время отправки (местное)")).toHaveLength(3);
     resolveAsk({ id: "m3", kind: "assistant", text: "Ок" });
     await waitFor(() => {
       expect(mockApi.getLiveChat.mock.calls.length).toBeGreaterThan(chatCallsBefore);
