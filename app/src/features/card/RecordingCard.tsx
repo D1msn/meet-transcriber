@@ -530,7 +530,7 @@ export function RecordingCard({
     analysisMut.isPending ||
     titleMut.isPending;
 
-  const { data: detail, isLoading, error } = useQuery({
+  const { data: detail, isLoading, isFetching, error } = useQuery({
     queryKey: ["recording-detail", recordingId],
     queryFn: () => api.getRecordingDetail(recordingId),
     staleTime: 30_000,
@@ -749,13 +749,13 @@ export function RecordingCard({
 
   // Если фильтр по спикеру активен и после переназначения реплик не осталось — мягко снимаем фильтр.
   useEffect(() => {
-    if (!speakerFilter || segments.length === 0) return;
+    if (isFetching || !speakerFilter || segments.length === 0) return;
     const stillHas = segments.some((s) => s.speaker === speakerFilter);
     if (!stillHas) {
       setSpeakerFilter(null);
       showToast(`Все реплики «${speakerFilter}» разобраны, фильтр снят`, "info");
     }
-  }, [segments, setSpeakerFilter, showToast, speakerFilter]);
+  }, [isFetching, segments, setSpeakerFilter, showToast, speakerFilter]);
 
   useEffect(() => {
     setActiveMatchIdx(0);
@@ -2791,6 +2791,7 @@ export function RecordingCard({
           <SpeakersDrawer
             recordingId={recordingId}
             open={speakersOpen}
+            ownerName={bootstrapQ.data?.settings?.asr?.owner_name}
             hasAudio={summary.has_audio}
             segments={segments}
             onOpenRediarize={() => setRediarizeOpen(true)}

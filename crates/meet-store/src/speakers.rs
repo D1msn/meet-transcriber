@@ -38,6 +38,7 @@ pub struct SpeakerStats {
 pub struct SpeakerPanelData {
     pub speakers: Vec<SpeakerStats>,
     pub can_undo: bool,
+    pub recorded_owner: Option<String>,
 }
 
 /// Собрать статистику по спикерам записи (доли времени, цитаты, наличие эмбеддинга и профиля в базе голосов).
@@ -46,13 +47,25 @@ pub fn list_recording_speakers(folder: &Path, voices_dir: &Path) -> Result<Speak
     if !tr_path.is_file() {
         return Ok(SpeakerPanelData {
             speakers: Vec::new(),
+            recorded_owner: None,
             can_undo: folder.join("transcript.json.bak").is_file(),
         });
     }
     let tr: Transcript = serde_json::from_str(&fs::read_to_string(&tr_path)?)?;
-    let embeddings = load_recording_embeddings(folder);
+    let (embeddings, mut owners) = load_recording_embeddings(folder);
     let voice_db = load_voice_db(voices_dir);
     let known_voices: HashSet<String> = voice_db.iter().map(|(n, _)| n.clone()).collect();
+
+    // На mic бывают и коллеги. Только эти быстрые пути mic_split подтвердили
+    // голос владельца по профилю для всей дорожки.
+    let owner_mic = tr.extra.get("mic_split").is_some_and(|report| {
+        report["fast"] == true
+            && report["has_owner_profile"] == true
+            && matches!(report["status"].as_str(), Some("fast_owner_probe" | "ok"))
+    });
+    if let Some(owner) = tr.speakers.get("OWNER") {
+        owners.insert(owner.nfc().collect());
+    }
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut durations: HashMap<String, f64> = HashMap::new();
@@ -62,6 +75,9 @@ pub fn list_recording_speakers(folder: &Path, voices_dir: &Path) -> Result<Speak
 
     for seg in &tr.segments {
         let name: String = seg.speaker.nfc().collect();
+        if owner_mic && seg.track.as_deref() == Some("mic") {
+            owners.insert(name.clone());
+        }
         let dur = (seg.end - seg.start).max(0.0);
         *counts.entry(name.clone()).or_default() += 1;
         *durations.entry(name.clone()).or_default() += dur;
@@ -97,6 +113,13 @@ pub fn list_recording_speakers(folder: &Path, voices_dir: &Path) -> Result<Speak
             samples.insert(name, (quote_text, seg.start, seg.end, score));
         }
     }
+
+    owners.retain(|name| counts.contains_key(name) && !name.trim().is_empty());
+    let recorded_owner = if owners.len() == 1 {
+        owners.into_iter().next()
+    } else {
+        None
+    };
 
     let mut speakers: Vec<SpeakerStats> = counts
         .into_iter()
@@ -140,6 +163,7 @@ pub fn list_recording_speakers(folder: &Path, voices_dir: &Path) -> Result<Speak
 
     Ok(SpeakerPanelData {
         speakers,
+        recorded_owner,
         can_undo: folder.join("transcript.json.bak").is_file(),
     })
 }
@@ -185,7 +209,7 @@ pub fn rename_recording_speaker(
     write_atomic(&tr_path, out.as_bytes())?;
 
     if save_to_voice_db {
-        let embeddings = load_recording_embeddings(folder);
+        let (embeddings, _) = load_recording_embeddings(folder);
         if let Some(emb) = embeddings.get(&old_nfc) {
             append_voice_sample(voices_dir, &new_nfc, emb.clone(), recording_id)?;
         }
@@ -417,10 +441,11 @@ pub fn invalidate_words_for_indices(folder: &Path, indices: &[usize]) {
     }
 }
 
-fn load_recording_embeddings(folder: &Path) -> HashMap<String, Vec<f32>> {
+fn load_recording_embeddings(folder: &Path) -> (HashMap<String, Vec<f32>>, HashSet<String>) {
     let mut map = HashMap::new();
+    let mut owners = HashSet::new();
     let Ok(entries) = fs::read_dir(folder) else {
-        return map;
+        return (map, owners);
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -439,6 +464,13 @@ fn load_recording_embeddings(folder: &Path) -> HashMap<String, Vec<f32>> {
         };
         if let Some(arr) = v.get("speakers").and_then(|s| s.as_array()) {
             for item in arr {
+                // 0.6.x: OWNER с candidate=true — лишь предположение.
+                let is_owner = item["owner"] == true || item["label"] == "OWNER";
+                if is_owner && item["candidate"] != true {
+                    if let Some(name) = item["display"].as_str() {
+                        owners.insert(name.nfc().collect());
+                    }
+                }
                 let disp = item
                     .get("display")
                     .or_else(|| item.get("label"))
@@ -454,7 +486,7 @@ fn load_recording_embeddings(folder: &Path) -> HashMap<String, Vec<f32>> {
             }
         }
     }
-    map
+    (map, owners)
 }
 
 fn load_voice_db(voices_dir: &Path) -> Vec<(String, Vec<Vec<f32>>)> {

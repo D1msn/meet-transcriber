@@ -29,6 +29,7 @@ import { SplitSpeakerDialog } from "./SplitSpeakerDialog";
 
 interface Props {
   recordingId: string;
+  ownerName?: string;
   open: boolean;
   hasAudio?: boolean;
   segments?: Segment[];
@@ -38,6 +39,7 @@ interface Props {
 
 export function SpeakersDrawer({
   recordingId,
+  ownerName,
   open,
   hasAudio = false,
   segments = [],
@@ -134,7 +136,14 @@ export function SpeakersDrawer({
   if (!open) return null;
 
   const speakers = data?.speakers ?? [];
-  const selfSpeaker = speakers.find((spk) => spk.name === selfTarget);
+  const hasSpeaker = (name: string) => speakers.some((spk) => spk.name === name);
+  // До загрузки настроек не подставляем «Вы». Для старых записей без метки
+  // владельца сохраняем «Вы» с микрофона, если текущей подписи ещё нет.
+  const configured = ownerName == null ? null : ownerName.trim().normalize("NFC") || "Вы";
+  const legacyDefault = configured && !hasSpeaker(configured) && hasSpeaker("Вы") &&
+    segments.some((seg) => seg.track === "mic" && seg.speaker === "Вы");
+  const selfName = configured && (data?.recorded_owner ?? (legacyDefault ? "Вы" : configured));
+  const selfSpeaker = speakers.find((spk) => spk.name === selfTarget && spk.name !== selfName);
 
   return (
     <aside className="meet-drawer-enter absolute inset-y-0 right-0 z-20 flex h-full w-80 max-w-[85vw] shrink-0 flex-col border-l border-separator/80 bg-surface shadow-2xl xl:static xl:z-auto xl:bg-surface-secondary/35 xl:shadow-none">
@@ -313,7 +322,7 @@ export function SpeakersDrawer({
                       ? `Снять фильтр (${spk.segment_count})`
                       : `Показать реплики (${spk.segment_count})`}
                   </Button>
-                  {spk.name !== "Вы" && (
+                  {selfName && spk.name !== selfName && (
                     <Button
                       size="sm"
                       variant="outline"
@@ -510,17 +519,17 @@ export function SpeakersDrawer({
         </Tooltip>
       </div>
 
-      {selfSpeaker && (
+      {selfName && selfSpeaker && (
         <ConfirmDialog
           open
           onOpenChange={(v) => {
             if (!v) setSelfTarget(null);
           }}
           title={`«${selfSpeaker.name}» — это вы?`}
-          description={`Все реплики этого спикера (${selfSpeaker.segment_count}) в этой записи получат подпись «Вы». База голосов не изменится.`}
-          confirmLabel={speakers.some((spk) => spk.name === "Вы") ? "Объединить" : "Сохранить"}
+          description={`Все реплики этого спикера (${selfSpeaker.segment_count}) в этой записи получат подпись «${selfName}». База голосов не изменится.`}
+          confirmLabel={hasSpeaker(selfName) ? "Объединить" : "Сохранить"}
           onConfirm={() =>
-            renameMut.mutate({ oldName: selfSpeaker.name, newName: "Вы", save: false })
+            renameMut.mutate({ oldName: selfSpeaker.name, newName: selfName, save: false })
           }
         />
       )}

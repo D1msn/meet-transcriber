@@ -451,6 +451,7 @@ export interface SpeakerStats {
 }
 
 export interface SpeakerPanelData {
+  recorded_owner?: string | null;
   speakers: SpeakerStats[];
   can_undo: boolean;
 }
