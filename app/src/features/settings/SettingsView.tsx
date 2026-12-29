@@ -5,6 +5,7 @@ import { Button } from "../../components/ui/button";
 import { MeetRingMark } from "../../components/MeetRingMark";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { InfoTip } from "../../components/ui/info-tip";
+import { Slider } from "../../components/ui/slider";
 import { Switch } from "../../components/ui/switch";
 import { Spinner } from "../../components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
@@ -26,6 +27,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { trackActivity } from "../../lib/activityStore";
+import { CHAT_FONT_MAX, CHAT_FONT_MIN, chatFontSize } from "../../lib/chatFont";
 import { api } from "../../lib/ipc";
 import { useUiStore, type SettingsSection } from "../../lib/store";
 import type {
@@ -57,6 +59,8 @@ interface Props {
   onOpenLegacyCleanup?: () => void;
 }
 
+const CHAT_FONT_LABEL = "Размер шрифта чата ассистента";
+
 const SECTIONS: {
   id: SettingsSection;
   title: string;
@@ -67,7 +71,7 @@ const SECTIONS: {
     id: "general",
     title: "Общее",
     icon: Palette,
-    keywords: ["тема", "акцент", "палитра", "автозапуск", "папка", "записи", "модели", "анимации", "трей", "индикатор", "таймер"],
+    keywords: ["тема", "акцент", CHAT_FONT_LABEL.toLowerCase(), "hud", "палитра", "автозапуск", "папка", "записи", "модели", "анимации", "трей", "индикатор", "таймер"],
   },
   {
     id: "audio",
@@ -449,6 +453,11 @@ export function SettingsView({
                     </div>
                   </div>
                 </SettingRow>
+
+                <ChatFontSetting
+                  value={chatFontSize(settings.ui.assistant_chat_font_size)}
+                  onCommit={(size) => onPatch({ ui: { assistant_chat_font_size: size } })}
+                />
 
                 <SettingRow
                   label="Плавные анимации"
@@ -1311,6 +1320,28 @@ function SettingCard({
         {children}
       </div>
     </section>
+  );
+}
+
+function ChatFontSetting({ value, onCommit }: { value: number; onCommit: (size: number) => void }) {
+  const [size, setSize] = useState(value);
+  useEffect(() => setSize(value), [value]);
+
+  return (
+    <SettingRow label={CHAT_FONT_LABEL} hint="В карточке встречи, во время записи и в плавающем окне">
+      <div className="flex w-48 items-center gap-3">
+        <Slider
+          aria-label={CHAT_FONT_LABEL}
+          min={CHAT_FONT_MIN}
+          max={CHAT_FONT_MAX}
+          step={1}
+          value={[size]}
+          onValueChange={([next]) => setSize(next)}
+          onValueCommit={([next]) => onCommit(next)}
+        />
+        <span className="shrink-0 text-xs tabular-nums text-foreground">{size} px</span>
+      </div>
+    </SettingRow>
   );
 }
 

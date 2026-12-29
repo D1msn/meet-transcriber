@@ -40,6 +40,7 @@ import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { Spinner } from "../../components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import { formatDuration, speakerBadgeClass } from "../../lib/format";
+import { chatFontSize, chatFontStyle } from "../../lib/chatFont";
 import { api } from "../../lib/ipc";
 import { useRecordingStore } from "../../lib/recordingStore";
 import {
@@ -162,8 +163,9 @@ export function ActiveRecordingView({
     [segments.length, isDesktop, mobileTab],
     { count: segments.length },
   );
+  const chatSize = chatFontSize(settings?.ui?.assistant_chat_font_size);
   const chatScroll = useAutoScroll<HTMLDivElement>(
-    [chat.length, pendingUserMsg, streamingText, liveTools.length, consents.length, isDesktop, mobileTab, rightTab],
+    [chat.length, chatSize, pendingUserMsg, streamingText, liveTools.length, consents.length, isDesktop, mobileTab, rightTab],
     { instant: Boolean(streamingText), count: chat.length + (pendingUserMsg ? 1 : 0) },
   );
 
@@ -705,6 +707,7 @@ export function ActiveRecordingView({
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <div
           ref={chatScroll.containerRef}
+          style={chatFontStyle(chatSize)}
           onScroll={chatScroll.onScroll}
           className="min-h-0 min-w-0 flex-1 space-y-2.5 overflow-x-hidden overflow-y-auto px-3.5 py-3"
         >
@@ -778,7 +781,7 @@ export function ActiveRecordingView({
                       {via === "voice_button" ? "Кнопка голосом" : "Голосом"}
                     </div>
                   )}
-                  <div className="whitespace-pre-wrap leading-relaxed">{entry.text}</div>
+                  <div className="meet-chat-text whitespace-pre-wrap">{entry.text}</div>
                 </div>
               </div>
             );
@@ -799,7 +802,7 @@ export function ActiveRecordingView({
                   Важный вопрос к вам
                 </div>
               )}
-              <MarkdownView content={entry.text ?? ""} className="text-xs leading-relaxed" />
+              <MarkdownView content={entry.text ?? ""} className="meet-chat-text" />
 
               {buttons.length > 0 && (
                 <div className="mt-2 flex flex-wrap gap-1.5">
@@ -880,7 +883,7 @@ export function ActiveRecordingView({
           ) && (
             <div className="flex justify-end">
               <div className="max-w-[85%] rounded-2xl bg-accent px-3.5 py-2 text-xs leading-relaxed text-accent-foreground">
-                <p className="whitespace-pre-wrap">{pendingUserMsg.text}</p>
+                <p className="meet-chat-text whitespace-pre-wrap">{pendingUserMsg.text}</p>
               </div>
             </div>
           )}
@@ -897,7 +900,7 @@ export function ActiveRecordingView({
 
         {streamingText && (
           <div className="rounded-2xl border border-accent/30 bg-surface-secondary/45 px-3.5 py-2.5 text-xs">
-            <MarkdownView content={streamingText} className="text-xs leading-relaxed" />
+            <MarkdownView content={streamingText} className="meet-chat-text" />
           </div>
         )}
 

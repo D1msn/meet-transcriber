@@ -2744,6 +2744,7 @@ export function RecordingCard({
             <AssistantTab
               recordingId={recordingId}
               chat={detail.chat}
+              fontSize={bootstrapQ.data?.settings?.ui?.assistant_chat_font_size}
               quote={assistantQuote}
               onClearQuote={() => setAssistantQuote(null)}
             />

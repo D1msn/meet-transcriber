@@ -10,6 +10,7 @@ import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { Spinner } from "../../components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
+import { chatFontSize, chatFontStyle } from "../../lib/chatFont";
 import { api } from "../../lib/ipc";
 import {
   FALLBACK_MEET_COMMANDS,
@@ -29,6 +30,7 @@ import type {
 interface Props {
   recordingId: string;
   chat: ChatEntry[];
+  fontSize?: number;
   quote: string | null;
   onClearQuote: () => void;
 }
@@ -45,7 +47,8 @@ function fileBasename(p: string): string {
   return parts[parts.length - 1] || p;
 }
 
-export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) {
+export function AssistantTab({ recordingId, chat, fontSize, quote, onClearQuote }: Props) {
+  const chatSize = chatFontSize(fontSize);
   const qc = useQueryClient();
   const showToast = useUiStore((s) => s.showToast);
   const pendingAssistantPrompt = useUiStore((s) => s.pendingAssistantPrompt);
@@ -249,6 +252,7 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
   const chatScroll = useAutoScroll<HTMLDivElement>(
     [
       visibleMessages.length,
+      chatSize,
       pendingMsg,
       streamingText,
       liveTools.length,
@@ -344,6 +348,7 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           ref={chatScroll.containerRef}
+          style={chatFontStyle(chatSize)}
           onScroll={chatScroll.onScroll}
           className="flex-1 overflow-y-auto px-6 py-6"
         >
@@ -396,7 +401,7 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
             if (isUser) {
               return (
                 <div key={m.id} className="meet-msg-in flex justify-end">
-                  <div className="max-w-[82%] space-y-1.5 rounded-2xl border border-border/60 bg-surface-secondary/80 px-4 py-2.5 text-[13.5px] leading-relaxed text-foreground">
+                  <div className="max-w-[82%] space-y-1.5 rounded-2xl border border-border/60 bg-surface-secondary/80 px-4 py-2.5 leading-relaxed text-foreground">
                     {msgQuote && (
                       <div className="flex items-start gap-1.5 rounded-lg bg-surface/80 px-2.5 py-1.5 text-[11.5px] leading-snug text-muted">
                         <Quote className="mt-0.5 h-3 w-3 shrink-0 opacity-65" />
@@ -416,7 +421,7 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
                         ))}
                       </div>
                     )}
-                    <p className="whitespace-pre-wrap">{m.text}</p>
+                    <p className="meet-chat-text whitespace-pre-wrap">{m.text}</p>
                   </div>
                 </div>
               );
@@ -424,9 +429,14 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
 
             return (
               <div key={m.id} className="meet-msg-in group/msg space-y-1.5">
-                <div className="text-[14px] leading-[1.68] text-foreground/95">
-                  <MarkdownView content={m.text ?? ""} />
-                </div>
+                <MarkdownView
+                  content={m.text ?? ""}
+                  className={
+                    m.kind === "system"
+                      ? "text-[14px] leading-[1.68] text-foreground/95"
+                      : "meet-chat-text text-foreground/95"
+                  }
+                />
                 <div className="flex items-center gap-2 pt-0.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
                   <Tooltip>
                     <TooltipTrigger asChild>
@@ -460,7 +470,7 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
 
           {pendingMsg && (
             <div className="meet-msg-in flex justify-end">
-              <div className="max-w-[82%] space-y-1.5 rounded-2xl border border-border/60 bg-surface-secondary/80 px-4 py-2.5 text-[13.5px] leading-relaxed text-foreground">
+              <div className="max-w-[82%] space-y-1.5 rounded-2xl border border-border/60 bg-surface-secondary/80 px-4 py-2.5 leading-relaxed text-foreground">
                 {pendingMsg.quote && (
                   <div className="flex items-start gap-1.5 rounded-lg bg-surface/80 px-2.5 py-1.5 text-[11.5px] leading-snug text-muted">
                     <Quote className="mt-0.5 h-3 w-3 shrink-0 opacity-65" />
@@ -480,7 +490,7 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
                     ))}
                   </div>
                 )}
-                <p className="whitespace-pre-wrap">{pendingMsg.text}</p>
+                <p className="meet-chat-text whitespace-pre-wrap">{pendingMsg.text}</p>
               </div>
             </div>
           )}
@@ -495,9 +505,7 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
 
           {askMut.isPending && streamingText ? (
             <div className="meet-msg-in space-y-1.5">
-              <div className="text-[14px] leading-[1.68] text-foreground/95">
-                <MarkdownView content={streamingText} />
-              </div>
+              <MarkdownView content={streamingText} className="meet-chat-text text-foreground/95" />
               <div className="flex items-center gap-1.5 text-[11px] text-muted">
                 <Spinner size="sm" />
                 <span>Дописываю…</span>

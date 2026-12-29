@@ -49,6 +49,7 @@ import {
 import { Spinner } from "../components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import { formatDuration, speakerBadgeClass } from "../lib/format";
+import { chatFontSize, chatFontStyle } from "../lib/chatFont";
 import { api } from "../lib/ipc";
 import {
   FALLBACK_MEET_COMMANDS,
@@ -235,8 +236,9 @@ export function LiveHud() {
   const feedWidthRef = useRef(feedWidth);
   feedWidthRef.current = feedWidth;
   const splitContainerRef = useRef<HTMLDivElement>(null);
+  const chatSize = chatFontSize(settings?.ui?.assistant_chat_font_size);
   const chatScroll = useAutoScroll<HTMLDivElement>(
-    [chat.length, pendingUserMsg, thinking, streamingText, liveTools.length, consents.length, mode, tab, wideRightTab],
+    [chat.length, chatSize, pendingUserMsg, thinking, streamingText, liveTools.length, consents.length, mode, tab, wideRightTab],
     { instant: Boolean(streamingText), count: chat.length + (pendingUserMsg ? 1 : 0) },
   );
   const feedScroll = useAutoScroll<HTMLDivElement>(
@@ -1679,6 +1681,7 @@ export function LiveHud() {
                   <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                     <div
                       ref={chatScroll.containerRef}
+                      style={chatFontStyle(chatSize)}
                       onScroll={chatScroll.onScroll}
                       className={`flex-1 space-y-2.5 overflow-y-auto ${
                         isCompact ? "px-2.5 py-2" : "px-3.5 py-3"
@@ -1737,7 +1740,7 @@ export function LiveHud() {
                                     Голосом
                                   </div>
                                 )}
-                                <p className="whitespace-pre-wrap">{m.text}</p>
+                                <p className="meet-chat-text whitespace-pre-wrap">{m.text}</p>
                               </div>
                             </div>
                           );
@@ -1759,9 +1762,7 @@ export function LiveHud() {
                                 <span>Вопрос к вам</span>
                               </div>
                             )}
-                            <div className="text-xs leading-relaxed text-foreground/95">
-                              <MarkdownView content={m.text ?? ""} />
-                            </div>
+                            <MarkdownView content={m.text ?? ""} className="meet-chat-text text-foreground/95" />
                             {msgButtons.length > 0 && (
                               <div className="flex flex-wrap gap-1.5 pt-0.5">
                                 {msgButtons.map((btn) => (
@@ -1874,7 +1875,7 @@ export function LiveHud() {
                       ) && (
                         <div className="flex justify-end">
                           <div className="max-w-[85%] rounded-2xl border border-border/60 bg-surface-secondary/85 px-3 py-2 text-xs leading-relaxed text-foreground">
-                            <p className="whitespace-pre-wrap">{pendingUserMsg.text}</p>
+                            <p className="meet-chat-text whitespace-pre-wrap">{pendingUserMsg.text}</p>
                           </div>
                         </div>
                       )}
@@ -1894,9 +1895,7 @@ export function LiveHud() {
 
                     {thinking && streamingText ? (
                       <div className="space-y-1">
-                        <div className="text-xs leading-relaxed text-foreground/95">
-                          <MarkdownView content={streamingText} />
-                        </div>
+                        <MarkdownView content={streamingText} className="meet-chat-text text-foreground/95" />
                         <div className="flex items-center gap-1.5 text-[10px] text-muted">
                           <Spinner size="sm" />
                           <span>Дописываю…</span>

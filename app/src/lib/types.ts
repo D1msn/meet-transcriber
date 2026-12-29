@@ -210,6 +210,8 @@ export interface Settings {
     theme: "system" | "dark" | "light";
     aurora: "blue" | "violet" | "green" | "red" | "amber";
     motion: boolean;
+    // Настройка только интерфейса: в Rust сохраняется через UiSettings.extra.
+    assistant_chat_font_size?: number;
     autostart: boolean;
     tray_recording_indicator?: boolean;
     terms_accepted: string | null;
