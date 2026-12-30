@@ -8,6 +8,7 @@ import type {
   DiagnosticsPayload,
   GroupDef,
   LiveSegment,
+  MeetingRoute,
   ModelOption,
   ModelStatus,
   OwnerVoiceStatus,
@@ -649,6 +650,8 @@ function buildDetail(id: string): RecordingDetail {
   };
 }
 
+const demoRoutes = new Map<string, MeetingRoute>();
+
 export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   switch (cmd) {
     case "get_bootstrap":
@@ -995,6 +998,25 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
         supported: true,
       } as WatcherSnapshot as T;
 
+    case "meeting_route":
+    case "select_meeting_model": {
+      const id = String(args?.id ?? mockRecordingState.id ?? "hud");
+      const prior = demoRoutes.get(id);
+      if (cmd === "meeting_route" && prior) return prior as T;
+      if (prior && prior.revision !== args?.revision) throw new Error("Выбор изменился");
+      const choices = (await devInvoke<ProviderInfo[]>("list_llm_providers")).map((p) => ({
+        provider: p.id, available: p.available, kind: "unknown" as const, origin: null,
+      }));
+      const provider = args?.provider ?? settings.llm.provider;
+      const current = choices.find((p) => p.provider === provider) ?? choices[0];
+      const route: MeetingRoute = {
+        revision: String(Date.now()), current, auto: provider === "auto", choices,
+        model: args?.provider ? (args.model as string | null) : settings.llm.model,
+        blocked: !current.available, bound: true,
+      };
+      demoRoutes.set(id, route);
+      return route as T;
+    }
     case "list_llm_providers":
       return [
         { id: "agy", name: "Antigravity CLI (agy)", available: true, binary_path: "/usr/local/bin/agy", hint: "Подключён" },

@@ -13,11 +13,12 @@ use meet_audio::{
 };
 use meet_core::paths::write_atomic;
 use meet_core::{AgendaItem, AppPaths, ChatEntry, Settings, SlideCapture, SpeakerBriefing};
+use meet_llm::route::MeetingRoute;
 use meet_llm::{
     append_chat_entry, apply_agenda_updates, check_live_agenda, clear_chat,
     is_voice_addressing_assistant, is_voice_asking_to_see_screen, load_chat, match_voice_button,
     run_participant_turn_with_entries, update_live_summary, AssistantStreamEvent, LiveSummaryState,
-    LiveTranscriptLine, LlmConfig, ParticipantInput,
+    LiveTranscriptLine, ParticipantInput,
 };
 use meet_ml::asr::AsrEngine;
 use meet_store::Store;
@@ -44,6 +45,7 @@ pub struct LiveSegment {
 
 /// Захватываем при приёме IPC, до spawn_blocking и очереди live_turn_lock.
 pub struct ChatStamp {
+    pub route_revision: Option<String>,
     sent_at: SystemTime,
     audio_at_s: Option<f64>,
     generation: u64,
@@ -106,6 +108,8 @@ pub struct RecorderManager {
     live_agenda: Arc<Mutex<Vec<AgendaItem>>>,
     live_agenda_seen: Arc<Mutex<usize>>,
     live_agenda_lock: Arc<Mutex<()>>,
+    live_route: Mutex<MeetingRoute>,
+    route_epoch: AtomicU64,
     session_gen: Arc<AtomicU64>,
     pending_consents: ConsentMap,
 }
@@ -122,7 +126,11 @@ impl RecorderManager {
             .read()
             .map(|s| s.recording.auto_slides)
             .unwrap_or(false);
+        // The HUD can also be used before recording. Never reuse global chat switches.
+        let idle_route = MeetingRoute::new(&paths, &paths.data_dir.join("idle-hud"));
         let mgr = Arc::new(Self {
+            live_route: Mutex::new(idle_route),
+            route_epoch: AtomicU64::new(0),
             paths,
             settings,
             store,
@@ -264,6 +272,7 @@ impl RecorderManager {
             let mut fail_notified = false;
             let mut auth_paused = false;
             let mut last_llm_sig = (String::new(), Option::<String>::None, Option::<String>::None);
+            let mut last_route_epoch = 0;
             let mut last_dnd = false;
 
             loop {
@@ -294,6 +303,7 @@ impl RecorderManager {
                     })
                     .unwrap_or_default();
                 let cur_dnd = this.live_dnd.load(Ordering::Relaxed);
+                let route_epoch = this.route_epoch.load(Ordering::SeqCst);
                 let cur_gen = this.session_gen.load(Ordering::Relaxed);
                 if cur_gen != last_gen {
                     last_gen = cur_gen;
@@ -307,7 +317,10 @@ impl RecorderManager {
                     auth_paused = false;
                     last_llm_sig = cur_sig;
                     last_dnd = cur_dnd;
-                } else if cur_sig != last_llm_sig || (last_dnd && !cur_dnd) {
+                } else if cur_sig != last_llm_sig
+                    || (last_dnd && !cur_dnd)
+                    || last_route_epoch != route_epoch
+                {
                     last_llm_sig = cur_sig;
                     last_dnd = cur_dnd;
                     auth_paused = false;
@@ -317,6 +330,7 @@ impl RecorderManager {
                     last_dnd = cur_dnd;
                 }
 
+                last_route_epoch = route_epoch;
                 if cur_dnd || auth_paused {
                     let wake = Arc::clone(&this.rec_wake);
                     let guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1067,6 +1081,7 @@ impl RecorderManager {
         let Ok(_guard) = self.live_agenda_lock.try_lock() else {
             return Ok(());
         };
+        let route = self.live_route()?;
         let agenda_snap = self.live_agenda();
         if !agenda_snap.iter().any(|a| !a.done) {
             return Ok(());
@@ -1088,7 +1103,7 @@ impl RecorderManager {
         let fallback_at_s = segs.last().map(|s| s.start).unwrap_or(0.0);
         let cfg = {
             let s = self.settings.read().unwrap();
-            LlmConfig::from(&s.llm)
+            route.config(&s.llm)?
         };
 
         let updates = check_live_agenda(&agenda_snap, &new_lines, &cfg).map_err(|e| e.to_string())?;
@@ -1125,10 +1140,24 @@ impl RecorderManager {
         self.emit_event("library:updated", &id);
     }
 
+    pub fn live_route(&self) -> Result<MeetingRoute, String> {
+        self.live_route
+            .lock()
+            .map(|r| r.clone())
+            .map_err(|_| "Нет получателя встречи".into())
+    }
+
+    pub fn notify_route_changed(&self) {
+        self.route_epoch.fetch_add(1, Ordering::SeqCst);
+        self.emit_event("meeting:route", &());
+        self.wake_rec_threads();
+    }
+
     pub fn chat_stamp(&self) -> Result<ChatStamp, String> {
         let session = self.session.lock().map_err(|_| "Mutex poisoned")?;
         let active = session.as_ref();
         Ok(ChatStamp {
+            route_revision: None,
             sent_at: SystemTime::now(),
             audio_at_s: active.and_then(RecordingSession::audio_position_s),
             generation: self.session_gen.load(Ordering::SeqCst),
@@ -1204,6 +1233,7 @@ impl RecorderManager {
                 &message,
                 sent.sent_at,
                 Some(&sent),
+                sent.route_revision.as_deref(),
             )? {
                 return Ok(local_reply);
             }
@@ -1238,6 +1268,7 @@ impl RecorderManager {
         raw_msg: &str,
         sent_at: SystemTime,
         live: Option<&ChatStamp>,
+        revision: Option<&str>,
     ) -> Result<Option<ChatEntry>, String> {
         let trimmed = raw_msg.trim();
         let Some(rest) = trimmed.strip_prefix('/') else {
@@ -1247,11 +1278,18 @@ impl RecorderManager {
         let cmd = parts.next().unwrap_or("").to_lowercase();
         let arg = parts.next().map(str::trim).unwrap_or("");
 
+        let route = match live {
+            Some(sent) => match sent.recording.as_deref() {
+                Some(dir) => MeetingRoute::new(&self.paths, dir),
+                None => self.live_route()?,
+            },
+            None => MeetingRoute::new(&self.paths, folder.ok_or("Нет папки встречи")?),
+        };
         let reply_text = match cmd.as_str() {
             "help" => {
                 let provider = {
                     let s = self.settings.read().unwrap();
-                    s.llm.provider.clone()
+                    route.view(&s.llm)?.current.provider
                 };
                 let payload = meet_llm::discover_harness_commands(&provider, folder);
                 let meet_cmds: Vec<String> = payload
@@ -1302,7 +1340,7 @@ impl RecorderManager {
             "mcp" => {
                 let provider = {
                     let s = self.settings.read().unwrap();
-                    s.llm.provider.clone()
+                    route.view(&s.llm)?.current.provider
                 };
                 let payload = meet_llm::discover_harness_commands(&provider, folder);
                 if payload.mcp_servers.is_empty() {
@@ -1325,12 +1363,16 @@ impl RecorderManager {
             }
             "model" => {
                 if arg.is_empty() {
-                    let (provider, cur_model, cfg) = {
-                        let s = self.settings.read().unwrap();
-                        (s.llm.provider.clone(), s.llm.model.clone(), LlmConfig::from(&s.llm))
-                    };
-                    let active = meet_llm::resolve_active_provider(&provider);
-                    let cur = cur_model.as_deref().unwrap_or("по умолчанию");
+                    let settings = self.settings.read().unwrap().llm.clone();
+                    let view = route.view(&settings)?;
+                    if !view.bound || view.blocked {
+                        return Err(
+                            "Сначала выберите получателя через кнопку модели встречи.".into()
+                        );
+                    }
+                    let cfg = route.config(&settings)?;
+                    let active = cfg.provider.clone();
+                    let cur = view.model.as_deref().unwrap_or("по умолчанию");
                     let models = meet_llm::list_provider_models(&cfg, Some(&active));
                     let list: Vec<String> = models
                         .iter()
@@ -1346,17 +1388,17 @@ impl RecorderManager {
                         )
                     }
                 } else {
-                    let mut s = self.settings.write().unwrap();
-                    if arg.eq_ignore_ascii_case("default") || arg == "auto" {
-                        s.llm.model = None;
+                    let settings = self.settings.read().unwrap().llm.clone();
+                    let model = if arg.eq_ignore_ascii_case("default") || arg == "auto" {
+                        ""
                     } else {
-                        s.llm.model = Some(arg.to_string());
-                    }
-                    let _ = s.save(&self.paths);
-                    let cloned = s.clone();
-                    drop(s);
-                    self.emit_event("settings:updated", &cloned);
-                    format!("Модель переключена на `{arg}` для следующих ходов.")
+                        arg
+                    };
+                    route
+                        .plan(&settings, None, Some(model), false, revision)?
+                        .finish(&settings, false, true)?;
+                    self.notify_route_changed();
+                    format!("Модель `{arg}` выбрана только для этой встречи.")
                 }
             }
             _ => return Ok(None),
@@ -1575,6 +1617,7 @@ impl RecorderManager {
             .live_summary_lock
             .lock()
             .map_err(|_| "Mutex poisoned".to_string())?;
+        let route = self.live_route()?;
         let segs = self.live_segments();
         if segs.is_empty() {
             return Ok(self.live_summary());
@@ -1598,7 +1641,7 @@ impl RecorderManager {
 
         let (cfg, profile) = {
             let s = self.settings.read().unwrap();
-            (LlmConfig::from(&s.llm), s.assist.profile.clone())
+            (route.config(&s.llm)?, s.assist.profile.clone())
         };
 
         let mut next_state = self.live_summary();
@@ -1634,7 +1677,7 @@ impl RecorderManager {
         sent: &ChatStamp,
     ) -> Result<Vec<ChatEntry>, String> {
         let is_proactive = matches!(input, ParticipantInput::Proactive);
-        let folder = {
+        let (folder, route) = {
             let guard = self.session.lock().map_err(|_| "Mutex poisoned")?;
             let active = guard.as_ref();
             if sent.generation != self.session_gen.load(Ordering::SeqCst)
@@ -1642,9 +1685,20 @@ impl RecorderManager {
             {
                 return Err("Запись уже завершена".into());
             }
-            active
+            let folder = active
                 .filter(|s| !s.is_temporary())
-                .map(|s| s.folder().to_path_buf())
+                .map(|s| s.folder().to_path_buf());
+            (folder, self.live_route()?)
+        };
+        let cfg = {
+            let s = self.settings.read().unwrap();
+            if let Some(revision) = sent.route_revision.as_deref() {
+                route
+                    .plan(&s.llm, None, None, false, Some(revision))?
+                    .finish(&s.llm, false, false)?
+            } else {
+                route.config(&s.llm)?
+            }
         };
         let segs = self.live_segments();
         let seen = self
@@ -1676,10 +1730,9 @@ impl RecorderManager {
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
 
-        let (cfg, profile, frequency, mut autonomy, owner_name, kb_exclude) = {
+        let (profile, frequency, mut autonomy, owner_name, kb_exclude) = {
             let s = self.settings.read().unwrap();
             (
-                LlmConfig::from(&s.llm),
                 s.assist.profile.clone(),
                 s.assist.frequency.clone(),
                 s.assist.autonomy.clone(),
@@ -1843,6 +1896,12 @@ impl RecorderManager {
         let pcm_tap = session.pcm_tap();
         let snap = session.snapshot();
         let session_folder = (!temporary).then(|| session.folder().to_path_buf());
+        // Temporary recordings have a real folder too, even when chat stays in memory.
+        let route = MeetingRoute::new(&self.paths, session.folder());
+        if let Err(e) = route.start(&self.settings.read().unwrap().llm) {
+            warn!("Автоматическая обработка ИИ недоступна: {e}");
+        }
+        *self.live_route.lock().unwrap() = route;
 
         // ВАЖНО: выставляем `live_dnd` и сбрасываем живые буферы ДО публикации сессии (`*guard = Some`),
         // чтобы фоновый цикл ассистента не успел увидеть старые сегменты при `with_assistant = false`.
@@ -2757,6 +2816,7 @@ mod tests {
     #[test]
     fn queued_question_and_delayed_reply_keep_independent_times() {
         let sent = ChatStamp {
+            route_revision: None,
             sent_at: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
             audio_at_s: Some(12.25),
             generation: 1,

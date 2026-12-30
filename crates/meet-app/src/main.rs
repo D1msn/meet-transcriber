@@ -254,6 +254,8 @@ fn main() {
             commands::request_audio_permission,
             commands::get_watcher_status,
             commands::list_llm_providers,
+            commands::meeting_route,
+            commands::select_meeting_model,
             commands::generate_summary,
             commands::generate_analysis,
             commands::generate_title,

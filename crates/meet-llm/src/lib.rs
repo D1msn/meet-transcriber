@@ -6,6 +6,7 @@ pub mod attachments;
 pub mod consent;
 pub mod participant;
 pub mod provider;
+pub mod route;
 pub mod slash;
 pub mod tasks;
 

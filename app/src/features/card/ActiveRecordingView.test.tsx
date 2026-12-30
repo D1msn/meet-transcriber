@@ -93,6 +93,9 @@ vi.mock("../../lib/ipc", () => ({
     getRecordingStatus: vi.fn(async () => ({ ...BASE_REC, active: false })),
     extendRecordingSilence: vi.fn(async () => {}),
     openLiveHud: vi.fn(async () => {}),
+    meetingRoute: vi.fn(async () => ({
+      revision: "test-route", current: { provider: "claude", kind: "unknown" }, model: "sonnet", choices: [],
+    })),
     askLiveAssistant: vi.fn(async () => MOCK_CHAT[1]),
     clickLiveButton: vi.fn(async () => MOCK_CHAT[1]),
     reactLiveMessage: vi.fn(async () => null),
@@ -168,7 +171,7 @@ describe("ActiveRecordingView", () => {
     expect(screen.getByTitle("Позиция в записи: 00:09")).toHaveTextContent("00:09");
     expect(screen.getByTitle("Позиция в записи: 00:11")).toHaveTextContent("00:11");
     expect(screen.queryByRole("button", { name: /Перейти к моменту/ })).toBeNull();
-    expect(screen.getByTitle("Запрошено: chat-model")).toHaveTextContent("Запрос: chat-model · 3,2 с");
+    expect(screen.getByTitle("Запрошено: chat-model")).toHaveTextContent("Запрос: chat-model • 3,2 с");
     expect(screen.getByText("Голосом")).toBeInTheDocument();
     expect(screen.getByText("Ассистент, проверь SMDEV-42")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Открыть подробности" })).toBeInTheDocument();

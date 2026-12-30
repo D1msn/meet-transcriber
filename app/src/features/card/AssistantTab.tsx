@@ -1,3 +1,4 @@
+import { MeetingModel, useMeetingRoute } from "../../components/MeetingModel";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
@@ -52,6 +53,7 @@ function fileBasename(p: string): string {
 }
 
 export function AssistantTab({ recordingId, chat, meta, hasAudio, fontSize, quote, onClearQuote }: Props) {
+  const route = useMeetingRoute(recordingId);
   const chatSize = chatFontSize(fontSize);
   const playbackId = hasAudio ? recordingId : undefined;
   const qc = useQueryClient();
@@ -89,6 +91,7 @@ export function AssistantTab({ recordingId, chat, meta, hasAudio, fontSize, quot
   }, [pendingAssistantPrompt, setPendingAssistantPrompt]);
 
   useEffect(() => {
+    if (!route.view?.current.provider) return;
     let cancelled = false;
     api
       .listHarnessCommands(recordingId)
@@ -101,7 +104,7 @@ export function AssistantTab({ recordingId, chat, meta, hasAudio, fontSize, quot
     return () => {
       cancelled = true;
     };
-  }, [recordingId]);
+  }, [recordingId, route.view?.current.provider]);
 
   const slashSuggestions = useMemo(
     () => matchSlashSuggestions(harnessCommands, input),
@@ -203,6 +206,7 @@ export function AssistantTab({ recordingId, chat, meta, hasAudio, fontSize, quot
   const askMut = useMutation({
     mutationFn: (payload: {
       message: string;
+      revision: string;
       quote: string | null;
       attachments: string[];
     }) =>
@@ -211,6 +215,7 @@ export function AssistantTab({ recordingId, chat, meta, hasAudio, fontSize, quot
         payload.message,
         payload.quote,
         payload.attachments,
+        payload.revision,
       ),
     onSuccess: async () => {
       setErrorText(null);
@@ -222,6 +227,7 @@ export function AssistantTab({ recordingId, chat, meta, hasAudio, fontSize, quot
       setConsents([]);
     },
     onError: (err, vars) => {
+      void route.refresh();
       setPendingMsg(null);
       setStreamingText("");
       setLiveTools([]);
@@ -320,6 +326,11 @@ export function AssistantTab({ recordingId, chat, meta, hasAudio, fontSize, quot
       setClearConfirmOpen(true);
       return;
     }
+    if (!route.view) {
+      setErrorText("Не удалось определить получателя. Проверьте выбор модели.");
+      void route.refresh();
+      return;
+    }
     const expanded = lower.startsWith("/")
       ? MEET_PROMPT_EXPANSIONS[lower.slice(1)]
       : undefined;
@@ -340,6 +351,7 @@ export function AssistantTab({ recordingId, chat, meta, hasAudio, fontSize, quot
       attachments: activeAttachments,
     });
     askMut.mutate({
+      revision: route.view.revision,
       message: messageText,
       quote: activeQuote,
       attachments: activeAttachments,
@@ -685,8 +697,8 @@ export function AssistantTab({ recordingId, chat, meta, hasAudio, fontSize, quot
               placeholder={`Спросите о встрече (/ — команды и навыки) или вставьте скриншот (${typeof navigator !== "undefined" && /mac/i.test(navigator.platform) ? "Cmd+V" : "Ctrl+V"})…`}
               className="block max-h-40 min-h-[52px] w-full resize-none bg-transparent px-4 pt-3 text-[13.5px] leading-relaxed text-foreground outline-none placeholder:text-muted/75"
             />
-            <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1">
-              <div className="flex items-center gap-1">
+            <div className="@container flex items-center justify-between gap-2 px-2.5 pb-2 pt-1">
+              <div className="flex min-w-0 items-center gap-1">
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button
@@ -719,9 +731,10 @@ export function AssistantTab({ recordingId, chat, meta, hasAudio, fontSize, quot
                     <TooltipContent side="top">Очистить историю чата</TooltipContent>
                   </Tooltip>
                 )}
+                <MeetingModel route={route} busy={askMut.isPending} />
               </div>
-              <div className="flex items-center gap-2">
-                <span className="hidden text-[11px] text-muted/65 sm:inline">
+              <div className="flex shrink-0 items-center gap-2">
+                <span className="hidden text-[11px] text-muted/65 @[450px]:inline">
                   Enter — отправить
                 </span>
                 <Tooltip>

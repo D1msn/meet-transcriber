@@ -1,3 +1,4 @@
+import { trustOrigin } from "../../components/MeetingModel";
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -27,6 +28,7 @@ export function AiSettings({ settings, onPatch }: Props) {
   const [newWakeWord, setNewWakeWord] = useState("");
   const [checkResults, setCheckResults] = useState<Record<string, ProviderCheckResult>>({});
   const [checkingIds, setCheckingIds] = useState<Record<string, boolean>>({});
+  const server = trustOrigin(settings.llm.openai_base_url);
   const wakeWords = settings.assist.wake_words ?? [];
 
   const { data: providers = [], refetch, isFetching } = useQuery({
@@ -277,7 +279,7 @@ export function AiSettings({ settings, onPatch }: Props) {
             <div>
               <div className="text-xs font-medium">Провайдер</div>
               <div className="text-[11px] text-muted">
-                В режиме «Автоматически» выбирается первый готовый сервис
+                Для новых встреч. «Автоматически» закрепляет первый готовый сервис.
               </div>
             </div>
             <SelectField
@@ -391,13 +393,27 @@ export function AiSettings({ settings, onPatch }: Props) {
               defaultValue={settings.llm.openai_base_url ?? ""}
               onBlur={(e) =>
                 onPatch({
-                  llm: { openai_base_url: e.target.value.trim() || null },
+                  llm: {
+                    openai_base_url: e.target.value.trim() || null,
+                    ...(trustOrigin(e.target.value) !== server ? { trusted_openai_origin: null } : {}),
+                  },
                 })
               }
               placeholder="http://127.0.0.1:11434/v1"
               className="w-56 rounded-xl bg-surface px-2.5 py-1.5 font-mono text-[11px] outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
             />
           </div>
+
+          {server && (
+            <div className="flex items-center justify-between gap-4 py-3">
+              <div className="min-w-0">
+                <div className="break-words text-xs font-medium">Доверяю серверу {server}</div>
+                <div className="text-[11px] text-muted">Только отметка для этого адреса. Не отменяет подтверждение смены получателя.</div>
+              </div>
+              <Switch aria-label="Доверяю серверу" checked={settings.llm.trusted_openai_origin === server}
+                onCheckedChange={(checked) => onPatch({ llm: { trusted_openai_origin: checked ? server : null } })} />
+            </div>
+          )}
 
           {(settings.llm.provider === "openai" || Boolean(settings.llm.openai_base_url)) && (
             <div className="flex items-center justify-between gap-4 py-3">

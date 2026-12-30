@@ -17,6 +17,9 @@ afterEach(() => {
 
 const mockApi = vi.hoisted(() => ({
   listHarnessCommands: vi.fn(),
+  meetingRoute: vi.fn(async () => ({
+    revision: "test-route", current: { provider: "claude", kind: "unknown" }, model: "sonnet", choices: [],
+  })),
   askAssistant: vi.fn(),
   clearAssistantChat: vi.fn(),
   pickChatAttachment: vi.fn(),
@@ -149,10 +152,10 @@ describe("AssistantTab E2E", () => {
     );
 
     const meta = await screen.findByTitle(/Модель в ответе: vendor\/model/);
-    expect(meta).toHaveTextContent("vendor/model (запрос: alias) · 3,2 с");
+    expect(meta).toHaveTextContent("vendor/model (запрос: alias) • 3,2 с");
     expect(meta.title).toContain("Запрошено: alias");
     expect(meta.title).toContain("Провайдер: openai");
-    expect(screen.getByTitle("Провайдер: codex")).toHaveTextContent("codex · 0,0 с");
+    expect(screen.getByTitle("Провайдер: codex")).toHaveTextContent("codex • 0,0 с");
     expect(screen.queryByText(/ignored|claude|openai/)).not.toBeInTheDocument();
   });
 
@@ -194,6 +197,7 @@ describe("AssistantTab E2E", () => {
         "/newfeat ускорить поиск",
         "Проверь SMDEV-123",
         [],
+        "test-route",
       ),
     );
     expect(onClearQuote).toHaveBeenCalled();

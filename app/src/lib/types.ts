@@ -264,6 +264,7 @@ export interface Settings {
     effort: string | null;
     openai_base_url: string | null;
     openai_api_key?: string | null;
+    trusted_openai_origin?: string | null;
     proxy?: string | null;
     auto_summary: boolean;
     auto_analysis: boolean;
@@ -694,4 +695,23 @@ export interface AgendaItem {
   done: boolean;
   at_s: number | null;
   note: string | null;
+}
+
+export interface MeetingDestination {
+  provider: string;
+  origin: string | null;
+  available: boolean;
+  kind: "loopback" | "trusted" | "external" | "unknown";
+}
+
+export interface MeetingRoute {
+  revision: string;
+  current: MeetingDestination;
+  default_model?: boolean;
+  api_default?: string;
+  auto: boolean;
+  model: string | null;
+  blocked: boolean;
+  bound: boolean;
+  choices: MeetingDestination[];
 }

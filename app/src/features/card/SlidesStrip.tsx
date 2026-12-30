@@ -63,7 +63,7 @@ export function SlidesStrip({
             <Camera className="h-3.5 w-3.5 text-accent" />
             Слайды и экраны ({slides.length})
           </span>
-          <span>Нажмите на кадр, чтобы увеличить</span>
+          <span className="max-[480px]:sr-only">Нажмите на кадр, чтобы увеличить</span>
         </div>
 
         <div className="flex gap-2 overflow-x-auto pb-1">

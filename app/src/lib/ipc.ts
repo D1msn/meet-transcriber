@@ -27,6 +27,7 @@ import type {
   LibraryStats,
   LiveSegment,
   LiveSummaryState,
+  MeetingRoute,
   ModelOption,
   ModelStatus,
   OwnerVoiceStatus,
@@ -119,6 +120,9 @@ export const api = {
   requestAudioPermission: (kind: "microphone" | "screen") =>
     invoke<AudioPermissions>("request_audio_permission", { kind }),
   getWatcherStatus: () => invoke<WatcherSnapshot>("get_watcher_status"),
+  meetingRoute: (id: string | null) => invoke<MeetingRoute>("meeting_route", { id }),
+  selectMeetingModel: (id: string | null, revision: string, provider: string | null, model: string | null) =>
+    invoke<MeetingRoute>("select_meeting_model", { id, revision, provider, model }),
   listLlmProviders: () => invoke<ProviderInfo[]>("list_llm_providers"),
   generateSummary: (id: string, provider?: string | null, model?: string | null) =>
     invoke<string>("generate_summary", {
@@ -165,12 +169,13 @@ export const api = {
   askAssistant: (
     id: string,
     message: string,
-    quote?: string | null,
-    attachments?: string[],
+    quote: string | null | undefined,
+    attachments: string[] | undefined,
+    routeRevision: string,
   ) =>
     invoke<ChatEntry>("ask_assistant", {
       id,
-      message,
+      message, routeRevision,
       quote: quote ?? null,
       attachments: attachments && attachments.length > 0 ? attachments : null,
     }),
@@ -251,9 +256,9 @@ export const api = {
   getLiveYolo: () => invoke<boolean>("get_live_yolo"),
   setLiveYolo: (on: boolean) => invoke<boolean>("set_live_yolo", { on }),
   clearLiveChat: () => invoke<void>("clear_live_chat"),
-  askLiveAssistant: (message: string, attachments?: string[]) =>
+  askLiveAssistant: (message: string, attachments: string[], routeRevision: string) =>
     invoke<ChatEntry>("ask_live_assistant", {
-      message,
+      message, routeRevision,
       attachments: attachments && attachments.length > 0 ? attachments : null,
     }),
   clickLiveButton: (label: string) =>

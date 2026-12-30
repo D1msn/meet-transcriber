@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::{info, warn};
 
+pub(crate) const DEFAULT_API_MODEL: &str = "gpt-4o-mini";
 const HTTP_TIMEOUT_SECS: u64 = 180;
 const HTTP_MODELS_TIMEOUT_SECS: u64 = 15;
 const CLI_TIMEOUT: Duration = Duration::from_secs(240);
@@ -200,12 +201,25 @@ pub struct ProviderCheckResult {
 
 #[derive(Debug, Clone)]
 pub struct LlmConfig {
+    pub(crate) guard: Option<crate::route::DispatchGuard>,
     pub provider: String,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub openai_base_url: Option<String>,
     pub openai_api_key: Option<String>,
     pub proxy: Option<String>,
+}
+
+impl LlmConfig {
+    fn check_recipient(&self) -> Result<(), LlmError> {
+        if let Some(ref guard) = self.guard {
+            guard.check(self).map_err(|message| LlmError::Exec {
+                provider: self.provider.clone(),
+                message,
+            })?;
+        }
+        Ok(())
+    }
 }
 
 impl From<&LlmSettings> for LlmConfig {
@@ -237,6 +251,7 @@ impl From<&LlmSettings> for LlmConfig {
                     .map(String::from)
             });
         Self {
+            guard: None,
             provider: s.provider.clone(),
             model: s.model.clone().filter(|m| !m.trim().is_empty()),
             effort: s.effort.clone().filter(|e| !e.trim().is_empty()),
@@ -706,7 +721,7 @@ pub fn detect_providers(cfg: &LlmConfig) -> Vec<ProviderInfo> {
             id: "openai".into(),
             name: "Локальная модель или API (OpenAI-compat)".into(),
             available: openai_ok,
-            binary_path: cfg.openai_base_url.clone(),
+            binary_path: crate::route::origin(cfg),
             hint: "Ollama, LM Studio, vLLM, OpenRouter или любой /v1/chat/completions".into(),
         },
     ]
@@ -1211,6 +1226,7 @@ where
     FE: FnMut(AssistantStreamEvent),
     FC: FnMut(ConsentPrompt) -> bool,
 {
+    cfg.check_recipient()?;
     let chosen = resolve_provider(cfg)?;
     let t0 = Instant::now();
     info!(provider = %chosen, model = ?cfg.model, "Запрос к ИИ-провайдеру");
@@ -1230,7 +1246,7 @@ where
                     delta: d.to_string(),
                 });
             };
-            let requested = model.get_or_insert("gpt-4o-mini");
+            let requested = model.get_or_insert(DEFAULT_API_MODEL);
             run_openai(cfg, req, requested, &mut chunk_cb)?
         }
         _ => return Err(LlmError::NoProviderAvailable),
@@ -1253,7 +1269,7 @@ pub(crate) fn normalize_provider_alias(raw: &str) -> String {
     }
 }
 
-fn resolve_provider(cfg: &LlmConfig) -> Result<String, LlmError> {
+pub(crate) fn resolve_provider(cfg: &LlmConfig) -> Result<String, LlmError> {
     let pref = normalize_provider_alias(&cfg.provider);
     if pref != "auto" && !pref.is_empty() {
         return Ok(pref);
@@ -1268,13 +1284,15 @@ fn resolve_provider(cfg: &LlmConfig) -> Result<String, LlmError> {
 
 fn build_http_agent(timeout_secs: u64, proxy: Option<&str>) -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
+        // Не пересылать запросы и данные встречи другому получателю по Location.
+        .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(timeout_secs)));
     match proxy.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => {
             if let Ok(parsed) = ureq::Proxy::new(p) {
                 builder = builder.proxy(Some(parsed));
             } else {
-                warn!(proxy = %p, "Некорректный URL прокси для HTTP-клиента — работаю напрямую");
+                warn!("Некорректный URL прокси для HTTP-клиента — работаю напрямую");
                 builder = builder.proxy(None);
             }
         }
@@ -4318,7 +4336,14 @@ where
             request = request.header("Authorization", &format!("Bearer {key}"));
         }
 
+        cfg.check_recipient()?;
         match request.send(payload) {
+            Ok(resp) if resp.status().is_redirection() => {
+                return Err(LlmError::Exec {
+                    provider: "openai".into(),
+                    message: "Сервер перенаправляет запрос. Укажите конечный адрес API в настройках.".into(),
+                });
+            }
             Ok(mut resp) => {
                 let content_type = resp
                     .headers()
@@ -4575,6 +4600,7 @@ mod tests {
     #[test]
     fn normalizes_provider_aliases() {
         let cfg1 = LlmConfig {
+            guard: None,
             provider: "claude-code".into(),
             model: None,
             effort: None,
@@ -4585,6 +4611,7 @@ mod tests {
         assert_eq!(resolve_provider(&cfg1).unwrap(), "claude");
 
         let cfg2 = LlmConfig {
+            guard: None,
             provider: " OpenAI-Compatible ".into(),
             model: None,
             effort: None,
@@ -4841,6 +4868,7 @@ for line in sys.stdin:
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let cfg = LlmConfig {
+            guard: None,
             provider: "agy".into(),
             model: None,
             effort: None,
@@ -5148,6 +5176,7 @@ for line in sys.stdin:
         });
 
         let cfg = LlmConfig {
+            guard: None,
             provider: "openai".into(),
             model: Some("qwen3:8b".into()),
             effort: None,
@@ -5240,6 +5269,7 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"m1","type":"agent_message"
 
         // 1. Claude stream-json + proxy
         let cfg_claude = LlmConfig {
+            guard: None,
             provider: "claude".into(),
             model: Some("sonnet".into()),
             effort: Some("medium".into()),
@@ -5257,6 +5287,7 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"m1","type":"agent_message"
 
         // 2. Codex --json + proxy=none
         let cfg_codex = LlmConfig {
+            guard: None,
             provider: "codex".into(),
             model: Some("gpt-5.4".into()),
             effort: Some("high".into()),
@@ -5370,6 +5401,7 @@ for line in sys.stdin:
         std::fs::set_permissions(&codex_app, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let cfg = LlmConfig {
+            guard: None,
             provider: "codex".into(),
             model: Some("gpt-5.4".into()),
             effort: Some("medium".into()),
@@ -5409,6 +5441,7 @@ for line in sys.stdin:
     #[ignore = "Живая проверка локально установленного Antigravity CLI (agy)"]
     fn live_agy_provider_validation() {
         let cfg = LlmConfig {
+            guard: None,
             provider: "agy".into(),
             model: Some("gemini-4-neon-low".into()),
             effort: None,

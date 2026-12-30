@@ -2860,10 +2860,12 @@ dependencies = [
  "pdf-extract",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "ureq 3.6.0",
+ "url",
  "uuid",
  "zip 2.6.1",
 ]

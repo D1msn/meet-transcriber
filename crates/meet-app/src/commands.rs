@@ -15,6 +15,7 @@ use meet_core::{
     Analysis, AppPaths, ChatEntry, LibraryQuery, LibraryStats, RecordingDetail, RecordingSummary,
     Settings, VoiceProfile,
 };
+use meet_llm::route::{MeetingRoute, RouteView};
 use meet_llm::{
     apply_improve_edits as llm_apply_improve_edits,
     ask_assistant_interactive as llm_ask_assistant_interactive,
@@ -364,6 +365,7 @@ pub async fn import_audio_file(
     })
     .await
     .map_err(|e| e.to_string())??;
+    bind_new_recording(&state, &summary.id);
     let _ = app.emit("library:updated", &summary.id);
     if transcribe.unwrap_or(true) {
         let dir = state
@@ -467,24 +469,121 @@ pub fn list_llm_providers(state: State<'_, AppState>) -> Vec<ProviderInfo> {
     detect_providers(&cfg)
 }
 
-fn llm_config_with_override(
-    llm: &meet_core::settings::LlmSettings,
+fn bind_new_recording(state: &AppState, id: &str) {
+    if let Ok(route) = route_for(state, Some(id)) {
+        if let Err(e) = route.start(&state.settings.read().unwrap().llm) {
+            tracing::warn!("Автоматическая обработка ИИ недоступна: {e}");
+        }
+    }
+}
+
+fn route_for(state: &AppState, id: Option<&str>) -> Result<MeetingRoute, String> {
+    match id {
+        Some(id) => Ok(MeetingRoute::new(
+            &state.paths,
+            &state.store.recording_dir(id).map_err(|e| e.to_string())?,
+        )),
+        None => state.recorder.live_route(),
+    }
+}
+
+#[tauri::command]
+pub fn meeting_route(state: State<'_, AppState>, id: Option<String>) -> Result<RouteView, String> {
+    route_for(&state, id.as_deref())?.view(&state.settings.read().unwrap().llm)
+}
+
+/// The renderer never grants consent. Compare an immutable plan again after the native dialog.
+#[derive(Clone, Copy)]
+enum RouteUse {
+    Chat,
+    Select,
+    Once,
+    Terminal,
+}
+
+async fn authorize_route(
+    app: &AppHandle,
+    state: &AppState,
+    route: &MeetingRoute,
     provider: Option<String>,
     model: Option<String>,
-) -> LlmConfig {
-    let mut cfg = LlmConfig::from(llm);
-    if let Some(p) = provider.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        if p != cfg.provider {
-            // При смене провайдера для разового запуска сбрасываем глобальную модель,
-            // чтобы идентификатор модели от другого агента не попал в новый провайдер.
-            cfg.model = None;
+    revision: Option<&str>,
+    usage: RouteUse,
+) -> Result<LlmConfig, String> {
+    use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
+    let reset = matches!(usage, RouteUse::Select) && provider.is_none();
+    let plan = route.plan(
+        &state.settings.read().unwrap().llm,
+        provider.as_deref(),
+        model.as_deref(),
+        reset,
+        revision,
+    )?;
+    let persist =
+        matches!(usage, RouteUse::Select) || (matches!(usage, RouteUse::Chat) && !plan.bound);
+    if let Some(ref message) = plan.prompt {
+        let scope = if persist {
+            "Для этой встречи, включая автоматические запросы и обработку после записи."
+        } else if matches!(usage, RouteUse::Terminal) {
+            "Для этой сессии терминала с доступом к папке встречи. Настройки чата не изменятся."
+        } else {
+            "Только для этого запроса. Получатель встречи не изменится."
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .message(format!("{message}\n\n{scope}"))
+            .title("Разрешить передачу данных встречи?")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Разрешить".into(),
+                "Отмена".into(),
+            ))
+            .show(move |ok| {
+                let _ = tx.send(ok);
+            });
+        if !rx.await.unwrap_or(false) {
+            return Err("Передача отменена. Данные не отправлены.".into());
         }
-        cfg.provider = p;
     }
-    if let Some(m) = model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        cfg.model = Some(m);
+    let cfg = plan.finish(&state.settings.read().unwrap().llm, true, persist)?;
+    if persist {
+        state.recorder.notify_route_changed();
     }
-    cfg
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub async fn select_meeting_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: Option<String>,
+    revision: String,
+    provider: Option<String>,
+    model: Option<String>,
+) -> Result<RouteView, String> {
+    let route = route_for(&state, id.as_deref())?;
+    authorize_route(
+        &app,
+        &state,
+        &route,
+        provider,
+        model,
+        Some(&revision),
+        RouteUse::Select,
+    )
+    .await?;
+    route.view(&state.settings.read().unwrap().llm)
+}
+
+async fn run_config(
+    app: &AppHandle,
+    state: &AppState,
+    folder: &Path,
+    provider: Option<String>,
+    model: Option<String>,
+) -> Result<LlmConfig, String> {
+    let route = MeetingRoute::new(&state.paths, folder);
+    authorize_route(app, state, &route, provider, model, None, RouteUse::Once).await
 }
 
 #[tauri::command]
@@ -497,7 +596,7 @@ pub async fn generate_summary(
 ) -> Result<String, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
     let settings = state.settings.read().unwrap().clone();
-    let cfg = llm_config_with_override(&settings.llm, provider, model);
+    let cfg = run_config(&app, &state, &folder, provider, model).await?;
     let store = state.store.clone();
     let rec_id = id.clone();
     let folder_bg = folder.clone();
@@ -535,7 +634,7 @@ pub async fn generate_analysis(
     model: Option<String>,
 ) -> Result<Analysis, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
-    let cfg = llm_config_with_override(&state.settings.read().unwrap().llm, provider, model);
+    let cfg = run_config(&app, &state, &folder, provider, model).await?;
     let store = state.store.clone();
     let rec_id = id.clone();
     let analysis = tokio::task::spawn_blocking(move || {
@@ -558,7 +657,7 @@ pub async fn generate_title(
     model: Option<String>,
 ) -> Result<String, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
-    let cfg = llm_config_with_override(&state.settings.read().unwrap().llm, provider, model);
+    let cfg = run_config(&app, &state, &folder, provider, model).await?;
     let store = state.store.clone();
     let rec_id = id.clone();
     let title = tokio::task::spawn_blocking(move || {
@@ -581,7 +680,7 @@ pub async fn improve_transcript(
     model: Option<String>,
 ) -> Result<usize, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
-    let cfg = llm_config_with_override(&state.settings.read().unwrap().llm, provider, model);
+    let cfg = run_config(&app, &state, &folder, provider, model).await?;
     let store = state.store.clone();
     let data_dir = state.paths.data_dir.clone();
     let rec_id = id.clone();
@@ -616,6 +715,7 @@ pub async fn ask_assistant(
     id: String,
     message: String,
     quote: Option<String>,
+    route_revision: String,
     attachments: Option<Vec<String>>,
 ) -> Result<ChatEntry, String> {
     let sent_at = std::time::SystemTime::now();
@@ -630,17 +730,27 @@ pub async fn ask_assistant(
     if att_paths.is_empty() && quote.as_deref().map(str::trim).unwrap_or("").is_empty() {
         if let Some(local_reply) = state
             .recorder
-            .handle_local_slash_for_folder(Some(&folder), &message, sent_at, None)?
+            .handle_local_slash_for_folder(Some(&folder), &message, sent_at, None, Some(&route_revision))?
         {
             let _ = state.store.reindex_id(&id);
             let _ = app.emit("library:updated", &id);
             return Ok(local_reply);
         }
     }
-    let (cfg, profile, autonomy, kb_exclude) = {
+    let route = MeetingRoute::new(&state.paths, &folder);
+    let cfg = authorize_route(
+        &app,
+        &state,
+        &route,
+        None,
+        None,
+        Some(&route_revision),
+        RouteUse::Chat,
+    )
+    .await?;
+    let (profile, autonomy, kb_exclude) = {
         let s = state.settings.read().unwrap();
         (
-            LlmConfig::from(&s.llm),
             s.assist.profile.clone(),
             s.assist.autonomy.clone(),
             s.assist.kb_exclude.clone(),
@@ -1021,10 +1131,11 @@ pub fn list_harness_commands(
     state: State<'_, AppState>,
     recording_id: Option<String>,
 ) -> meet_llm::HarnessCommandsPayload {
-    let provider = {
-        let s = state.settings.read().unwrap();
-        s.llm.provider.clone()
-    };
+    let provider = route_for(&state, recording_id.as_deref())
+        .ok()
+        .and_then(|route| route.view(&state.settings.read().unwrap().llm).ok())
+        .map(|view| view.current.provider)
+        .unwrap_or_default();
     let cwd = recording_id
         .as_deref()
         .filter(|s| !s.trim().is_empty())
@@ -1130,12 +1241,32 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 
 #[tauri::command]
 pub async fn ask_live_assistant(
+    app: AppHandle,
+    route_revision: String,
     state: State<'_, AppState>,
     message: String,
     attachments: Option<Vec<String>>,
 ) -> Result<ChatEntry, String> {
     let recorder = state.recorder.clone();
-    let sent = recorder.chat_stamp()?;
+    let mut sent = recorder.chat_stamp()?;
+    let route = recorder.live_route()?;
+    let view = route.view(&state.settings.read().unwrap().llm)?;
+    let local = matches!(message.split_whitespace().next(), Some("/help" | "/mcp"));
+    if !view.bound && !local {
+        authorize_route(
+            &app,
+            &state,
+            &route,
+            None,
+            None,
+            Some(&route_revision),
+            RouteUse::Chat,
+        )
+        .await?;
+        sent.route_revision = Some(route.view(&state.settings.read().unwrap().llm)?.revision);
+    } else {
+        sent.route_revision = Some(route_revision);
+    }
     let att = attachments.unwrap_or_default();
     tokio::task::spawn_blocking(move || recorder.ask_live_assistant(message, att, sent))
         .await
@@ -1585,6 +1716,7 @@ pub struct SplitAssignmentInput {
 
 #[tauri::command]
 pub async fn preview_improve_transcript(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     scope: Option<String>,
@@ -1592,7 +1724,7 @@ pub async fn preview_improve_transcript(
     model: Option<String>,
 ) -> Result<Vec<ImproveEdit>, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
-    let cfg = llm_config_with_override(&state.settings.read().unwrap().llm, provider, model);
+    let cfg = run_config(&app, &state, &folder, provider, model).await?;
     let data_dir = state.paths.data_dir.clone();
     let scope_val = scope.unwrap_or_else(|| "terms".to_string());
     tokio::task::spawn_blocking(move || {
@@ -1762,6 +1894,7 @@ pub async fn merge_recordings(
     })
     .await
     .map_err(|e| e.to_string())??;
+    // A merged recording has no single inherited recipient. Ask on first use.
     let _ = app.emit("library:updated", &summary.id);
     Ok(summary)
 }
@@ -1831,6 +1964,7 @@ pub async fn pick_and_import_audio(
     })
     .await
     .map_err(|e| e.to_string())??;
+    bind_new_recording(&state, &summary.id);
     let _ = app.emit("library:updated", &summary.id);
     if let Ok(dir) = state.store.recording_dir(&summary.id) {
         let settings = state.settings.read().unwrap().clone();
@@ -1893,7 +2027,24 @@ pub async fn pty_spawn(
         .recording_dir(&recording_id)
         .map_err(|e| e.to_string())?;
     let paths = state.paths.clone();
-    let settings = state.settings.read().unwrap().clone();
+    let mut settings = state.settings.read().unwrap().clone();
+    if !matches!(
+        provider.trim().to_lowercase().as_str(),
+        "shell" | "terminal"
+    ) {
+        let route = MeetingRoute::new(&paths, &folder);
+        let cfg = authorize_route(
+            &app,
+            &state,
+            &route,
+            Some(provider.clone()),
+            None,
+            None,
+            RouteUse::Terminal,
+        )
+        .await?;
+        settings.llm.proxy = cfg.proxy;
+    }
     let pty = state.pty.clone();
     let do_resume = resume.unwrap_or(false);
     tokio::task::spawn_blocking(move || {

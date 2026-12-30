@@ -18,6 +18,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use meet_core::paths::write_atomic;
 use meet_core::{AppPaths, LibraryQuery, Settings};
+use meet_llm::route::MeetingRoute;
 use meet_llm::{
     ask_assistant, generate_analysis, generate_summary, improve_transcript, LlmConfig,
 };
@@ -722,6 +723,12 @@ async fn get_summary(
     Ok(Json(json!({ "summary": detail.summary_md })))
 }
 
+fn api_config(st: &ApiState, dir: &std::path::Path) -> Result<LlmConfig, (StatusCode, String)> {
+    MeetingRoute::new(&st.paths, dir)
+        .config(&st.settings.read().unwrap().llm)
+        .map_err(|e| (StatusCode::CONFLICT, e))
+}
+
 async fn run_summary(
     State(st): State<ApiState>,
     AxumPath(id): AxumPath<String>,
@@ -731,7 +738,7 @@ async fn run_summary(
         .recording_dir(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
     let settings = st.settings.read().unwrap().clone();
-    let cfg = LlmConfig::from(&settings.llm);
+    let cfg = api_config(&st, &dir)?;
     let folder = dir.clone();
     let md = tokio::task::spawn_blocking(move || generate_summary(&folder, &cfg))
         .await
@@ -764,7 +771,7 @@ async fn run_analysis(
         .store
         .recording_dir(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    let cfg = LlmConfig::from(&st.settings.read().unwrap().llm);
+    let cfg = api_config(&st, &dir)?;
     let analysis = tokio::task::spawn_blocking(move || generate_analysis(&dir, &cfg))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -782,7 +789,7 @@ async fn run_improve(
         .store
         .recording_dir(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    let cfg = LlmConfig::from(&st.settings.read().unwrap().llm);
+    let cfg = api_config(&st, &dir)?;
     let data_dir = st.paths.data_dir.clone();
     let edited = tokio::task::spawn_blocking(move || {
         let gloss = meet_llm::load_lexicon_for_llm(&data_dir);
@@ -805,10 +812,10 @@ async fn run_ask(
         .store
         .recording_dir(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    let (cfg, profile, autonomy, kb_exclude) = {
+    let cfg = api_config(&st, &dir)?;
+    let (profile, autonomy, kb_exclude) = {
         let s = st.settings.read().unwrap();
         (
-            LlmConfig::from(&s.llm),
             s.assist.profile.clone(),
             s.assist.autonomy.clone(),
             s.assist.kb_exclude.clone(),

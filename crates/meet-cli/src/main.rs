@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 use meet_audio::{check_permissions, list_devices, RecordingConfig, RecordingSession};
 use meet_core::paths::write_atomic;
 use meet_core::{AppPaths, LibraryQuery, Settings, Transcript};
+use meet_llm::route::MeetingRoute;
 use meet_llm::{
     apply_improve_edits, ask_assistant, detect_providers, generate_analysis, generate_summary,
     generate_title, load_lexicon_for_llm, preview_improve_transcript, LlmConfig,
@@ -180,15 +181,36 @@ fn daemon_post(paths: &AppPaths, path: &str, body: Value) -> Result<Value> {
         .map_err(|e| anyhow::anyhow!("Некорректный JSON от Meet API: {e}"))
 }
 
-fn llm_config_with_override(settings: &Settings, args: &[String]) -> LlmConfig {
-    let mut cfg = LlmConfig::from(&settings.llm);
-    if let Some(p) = flag_value(args, "--provider") {
-        cfg.provider = p;
+fn llm_config_with_override(
+    paths: &AppPaths,
+    folder: &Path,
+    settings: &Settings,
+    args: &[String],
+) -> Result<LlmConfig> {
+    let route = MeetingRoute::new(paths, folder);
+    let plan = route
+        .plan(
+            &settings.llm,
+            flag_value(args, "--provider").as_deref(),
+            flag_value(args, "--model").as_deref(),
+            false,
+            None,
+        )
+        .map_err(anyhow::Error::msg)?;
+    if let Some(ref message) = plan.prompt {
+        use std::io::IsTerminal;
+        if !io::stdin().is_terminal() {
+            bail!("Сначала подтвердите получателя в Meet");
+        }
+        eprintln!("{message}\nТолько для этого запроса. Введите ДА для подтверждения:");
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if answer.trim() != "ДА" {
+            bail!("Передача отменена");
+        }
     }
-    if let Some(m) = flag_value(args, "--model") {
-        cfg.model = Some(m);
-    }
-    cfg
+    plan.finish(&settings.llm, true, false)
+        .map_err(anyhow::Error::msg)
 }
 
 fn load_hotwords_for_cli(paths: &AppPaths, args: &[String]) -> Option<String> {
@@ -316,6 +338,9 @@ fn main() -> Result<()> {
             let store = Store::open(&paths, &settings)?;
             let summary = store.import_audio_file(&src)?;
             let rec_dir = store.recording_dir(&summary.id)?;
+            if let Err(e) = MeetingRoute::new(&paths, &rec_dir).start(&settings.llm) {
+                eprintln!("ИИ приостановлен: {e}");
+            }
             if !has_flag(&args, "--no-transcribe") {
                 run_transcribe_folder(&paths, &settings, &models_dir, &rec_dir, &args)?;
                 let _ = store.reindex_id(&summary.id);
@@ -507,6 +532,9 @@ fn main() -> Result<()> {
                 call_app: None,
             };
             let session = RecordingSession::start(cfg)?;
+            if let Err(e) = MeetingRoute::new(&paths, session.folder()).start(&settings.llm) {
+                eprintln!("ИИ приостановлен: {e}");
+            }
             eprintln!("Запись началась: {} (Enter — остановить)", session.id());
             if let Some(secs) = seconds {
                 std::thread::sleep(Duration::from_secs(secs));
@@ -528,7 +556,7 @@ fn main() -> Result<()> {
             let store = Store::open(&paths, &settings)?;
             store.sync()?;
             let (id, folder) = resolve_recording(&store, raw_target)?;
-            let cfg = llm_config_with_override(&settings, &args);
+            let cfg = llm_config_with_override(&paths, &folder, &settings, &args)?;
             let md = generate_summary(&folder, &cfg)?;
             let _ = store.reindex_id(&id);
             if has_flag(&args, "--json") {
@@ -544,7 +572,7 @@ fn main() -> Result<()> {
             let store = Store::open(&paths, &settings)?;
             store.sync()?;
             let (id, folder) = resolve_recording(&store, raw_target)?;
-            let cfg = llm_config_with_override(&settings, &args);
+            let cfg = llm_config_with_override(&paths, &folder, &settings, &args)?;
             let analysis = generate_analysis(&folder, &cfg)?;
             let _ = store.reindex_id(&id);
             println!("{}", serde_json::to_string_pretty(&analysis)?);
@@ -556,7 +584,7 @@ fn main() -> Result<()> {
             let store = Store::open(&paths, &settings)?;
             store.sync()?;
             let (id, folder) = resolve_recording(&store, raw_target)?;
-            let cfg = llm_config_with_override(&settings, &args);
+            let cfg = llm_config_with_override(&paths, &folder, &settings, &args)?;
             let title = generate_title(&folder, &cfg)?;
             let _ = store.reindex_id(&id);
             if has_flag(&args, "--json") {
@@ -572,7 +600,7 @@ fn main() -> Result<()> {
             let store = Store::open(&paths, &settings)?;
             store.sync()?;
             let (id, folder) = resolve_recording(&store, raw_target)?;
-            let cfg = llm_config_with_override(&settings, &args);
+            let cfg = llm_config_with_override(&paths, &folder, &settings, &args)?;
             let glossary = load_lexicon_for_llm(&paths.data_dir);
             let scope = if has_flag(&args, "--all") { "all" } else { "terms" };
             let apply = has_flag(&args, "--apply") && !has_flag(&args, "--dry-run");
@@ -633,7 +661,7 @@ fn main() -> Result<()> {
             if question.trim().is_empty() {
                 bail!("Укажите вопрос после пути/ID записи");
             }
-            let cfg = llm_config_with_override(&settings, &args);
+            let cfg = llm_config_with_override(&paths, &folder, &settings, &args)?;
             let (_u, reply) = ask_assistant(
                 &folder,
                 &cfg,

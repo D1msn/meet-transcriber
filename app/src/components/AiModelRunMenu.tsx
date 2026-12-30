@@ -35,7 +35,7 @@ export function formatAiTargetLabel(
   target: AiRunTarget | null | undefined,
   providers: ProviderInfo[],
 ): string {
-  if (!target?.provider && !target?.model) return "Из настроек";
+  if (!target?.provider && !target?.model) return "Модель встречи";
   if (target.label) return target.label;
   const provName = target.provider
     ? providers.find((p) => p.id === target.provider)?.name ??
@@ -192,7 +192,7 @@ export function AiRunSplitButton({
           </div>
           <DropdownMenuItem onSelect={() => onRun(undefined)}>
             <Check className="h-3.5 w-3.5 text-accent" />
-            <span>Из настроек по умолчанию</span>
+            <span>Модель встречи</span>
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           {providers.map((p) => (
@@ -239,8 +239,8 @@ export function AiModelPickerSection({
     {
       value: "",
       label: defaultProviderLabel
-        ? `Из настроек (${defaultProviderLabel})`
-        : "Из настроек",
+        ? `Модель встречи (${defaultProviderLabel})`
+        : "Модель встречи",
     },
     ...providers
       .filter((p) => p.available)

@@ -33,6 +33,9 @@ const mockApi = vi.hoisted(() => ({
   setLiveAgenda: vi.fn(),
   toggleLiveAgendaItem: vi.fn(),
   captureLiveSlide: vi.fn(),
+  meetingRoute: vi.fn(async () => ({
+    revision: "test-route", current: { provider: "claude", kind: "unknown" }, model: "sonnet", choices: [],
+  })),
   askLiveAssistant: vi.fn(),
   clickLiveButton: vi.fn(),
   reactLiveMessage: vi.fn(),
@@ -178,7 +181,7 @@ describe("LiveHud E2E interactions", () => {
     expect(screen.getByTitle("Позиция в записи: 00:00")).toBeInTheDocument();
     expect(screen.getByTitle("Позиция в записи: 00:20")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Перейти к моменту/ })).toBeNull();
-    expect(screen.getByTitle(/Модель в ответе: live-model/)).toHaveTextContent("live-model · 1,0 с");
+    expect(screen.getByTitle(/Модель в ответе: live-model/)).toHaveTextContent("live-model • 1,0 с");
     const btnCheck = screen.getByRole("button", { name: "Да, проверь" });
     fireEvent.click(btnCheck);
     await waitFor(() => expect(mockApi.clickLiveButton).toHaveBeenCalledWith("Да, проверь"));

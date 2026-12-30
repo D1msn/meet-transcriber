@@ -1,3 +1,4 @@
+import { MeetingModel, useMeetingRoute } from "../components/MeetingModel";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -231,6 +232,7 @@ export function LiveHud() {
   const [discardOpen, setDiscardOpen] = useState(false);
   const [stopTempOpen, setStopTempOpen] = useState(false);
   const [clearChatOpen, setClearChatOpen] = useState(false);
+  const route = useMeetingRoute(null, rec?.id);
   const [err, setErr] = useState<string | null>(null);
   const [feedWidth, setFeedWidth] = useState<number>(loadFeedWidth);
   const [resizingFeed, setResizingFeed] = useState(false);
@@ -238,6 +240,21 @@ export function LiveHud() {
   const feedWidthRef = useRef(feedWidth);
   feedWidthRef.current = feedWidth;
   const splitContainerRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!route.view?.current.provider) return;
+    let cancelled = false;
+    api
+      .listHarnessCommands(null)
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.commands?.length) setHarnessCommands(res.commands);
+        if (res?.provider) setHarnessProvider(res.provider);
+      })
+      .catch(() => {});
+
+    return () => { cancelled = true; };
+  }, [route.view?.current.provider, rec?.id]);
+
   const chatSize = chatFontSize(settings?.ui?.assistant_chat_font_size);
   const chatScroll = useAutoScroll<HTMLDivElement>(
     [chat.length, chatSize, pendingUserMsg, thinking, streamingText, liveTools.length, consents.length, mode, tab, wideRightTab],
@@ -294,14 +311,6 @@ export function LiveHud() {
     api.getLiveDnd().then(setDnd).catch(() => {});
     api.getLiveBriefings().then(setBriefings).catch(() => {});
     api.getLiveAgenda().then(setAgenda).catch(() => {});
-    api
-      .listHarnessCommands(null)
-      .then((res) => {
-        if (res?.commands?.length) setHarnessCommands(res.commands);
-        if (res?.provider) setHarnessProvider(res.provider);
-      })
-      .catch(() => {});
-
     const unsubs: (() => void)[] = [];
     let cancelled = false;
     (async () => {
@@ -422,13 +431,6 @@ export function LiveHud() {
           latestSettings = e.payload;
           setSettings(e.payload);
           applyTheme(e.payload);
-          api
-            .listHarnessCommands(null)
-            .then((res) => {
-              if (res?.commands?.length) setHarnessCommands(res.commands);
-              if (res?.provider) setHarnessProvider(res.provider);
-            })
-            .catch(() => {});
         });
         if (cancelled) {
           u1(); u3(); u3rel(); u4(); u4prot(); u4yolo(); u4dnd(); u4brief(); u4agenda(); u5user(); u5(); u5sum(); u5pro(); u6(); u6tool(); u6consent(); u7();
@@ -695,6 +697,11 @@ export function LiveHud() {
       return;
     }
 
+    if (!route.view) {
+      setErr("Не удалось определить получателя. Проверьте выбор модели.");
+      void route.refresh();
+      return;
+    }
     let prompt = raw || "Посмотри приложенные файлы в контексте звонка.";
     if (raw.startsWith("/")) {
       const cmd = raw.slice(1).split(/\s+/)[0]?.toLowerCase() ?? "";
@@ -724,10 +731,15 @@ export function LiveHud() {
     setThinking(true);
     chatScroll.scrollToBottom();
     try {
-      await api.askLiveAssistant(prompt, activeAttachments);
+      await api.askLiveAssistant(prompt, activeAttachments, route.view.revision);
       const latest = await api.getLiveChat();
       setChat(latest);
     } catch (e) {
+      void route.refresh();
+      if (!override) {
+        setInput((cur) => cur || raw);
+        setAttachments((cur) => cur.length ? cur : activeAttachments);
+      }
       setErr(String(e));
     } finally {
       setThinking(false);
@@ -892,7 +904,7 @@ export function LiveHud() {
               size={18}
               recording={isRecording}
               alt="Meet"
-              className={yolo && dnd ? "@max-[330px]:hidden" : ""}
+              className={yolo || dnd ? "@max-[360px]:hidden" : "@max-[305px]:hidden"}
             />
             <span
               className={`whitespace-nowrap text-xs font-semibold ${
@@ -1083,7 +1095,7 @@ export function LiveHud() {
                   onClick={() => switchMode(mode === "compact" ? "chat" : "compact")}
                   className={`h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground ${
                     isCompact
-                      ? yolo || dnd ? "hidden @[310px]:inline-flex" : "inline-flex"
+                      ? yolo || dnd ? "hidden @[350px]:inline-flex" : "inline-flex"
                       : "hidden @[390px]:inline-flex"
                   }`}
                 >
@@ -1118,6 +1130,7 @@ export function LiveHud() {
               </TooltipContent>
             </Tooltip>
 
+            <MeetingModel route={route} variant="hud" busy={thinking} />
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button

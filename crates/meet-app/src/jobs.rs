@@ -280,7 +280,15 @@ impl JobManager {
                                     || llm_settings.auto_analysis
                                     || llm_settings.auto_title);
 
-                            if run_auto_llm {
+                            // No interactive consent in a worker. Keep the transcription and local export.
+                            let auto_cfg = run_auto_llm.then(|| {
+                                meet_llm::route::MeetingRoute::new(
+                                    &AppPaths::from_data_dir(&task.data_dir), &task.recording_dir,
+                                ).config(&llm_settings).map_err(|e| {
+                                    tracing::warn!("Автообработка ИИ приостановлена: {e}");
+                                }).ok()
+                            }).flatten();
+                            if let Some(cfg) = auto_cfg {
                                 // Пост-обработка через ИИ в фоновом потоке (+ автоэкспорт после готовности итогов)
                                 let folder = task.recording_dir.clone();
                                 let rec_id = task.recording_id.clone();
@@ -289,7 +297,6 @@ impl JobManager {
                                 let app_ai = app_bg.clone();
                                 let settings_ai = full_settings.clone();
                                 thread::spawn(move || {
-                                    let cfg = meet_llm::LlmConfig::from(&llm_settings);
                                     if llm_settings.auto_improve {
                                         let lex = meet_llm::load_lexicon_for_llm(&data_dir_ai);
                                         match meet_llm::preview_improve_transcript(

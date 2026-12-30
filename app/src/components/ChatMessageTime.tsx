@@ -74,7 +74,7 @@ export function ChatMessageTime({ entry, meta, playbackId }: {
         <button
           type="button"
           className={`${item} rounded-sm text-accent hover:underline focus-visible:outline-2 focus-visible:outline-offset-2`}
-          title={label + " · Перейти и воспроизвести"}
+          title={label + " • Перейти и воспроизвести"}
           aria-label={`Перейти к моменту записи ${position.approximate ? "примерно " : ""}${stamp}`}
           onClick={() => playClock.seekFor(playbackId, position.seconds)}
         >

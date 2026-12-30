@@ -43,7 +43,7 @@ export function AssistantReplyMeta({ entry }: { entry: ChatEntry }) {
       )}
       {elapsed && (
         <span className="shrink-0 whitespace-nowrap tabular-nums">
-          {label && " · "}{elapsed}
+          {label && " • "}{elapsed}
         </span>
       )}
     </div>

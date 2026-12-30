@@ -1,3 +1,4 @@
+import { MeetingModel, useMeetingRoute } from "../../components/MeetingModel";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -158,6 +159,7 @@ export function ActiveRecordingView({
   const [summaryBusy, setSummaryBusy] = useState(false);
   const [copiedFeed, setCopiedFeed] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const route = useMeetingRoute(null, rec?.id);
   const [err, setErr] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -165,6 +167,20 @@ export function ActiveRecordingView({
     [segments.length, isDesktop, mobileTab],
     { count: segments.length },
   );
+  useEffect(() => {
+    if (!route.view?.current.provider) return;
+    let cancelled = false;
+    api
+      .listHarnessCommands(null)
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.commands?.length) setHarnessCommands(res.commands);
+      })
+      .catch(() => {});
+
+    return () => { cancelled = true; };
+  }, [route.view?.current.provider, rec?.id]);
+
   const chatSize = chatFontSize(settings?.ui?.assistant_chat_font_size);
   const chatScroll = useAutoScroll<HTMLDivElement>(
     [chat.length, chatSize, pendingUserMsg, streamingText, liveTools.length, consents.length, isDesktop, mobileTab, rightTab],
@@ -186,13 +202,6 @@ export function ActiveRecordingView({
     api.getLiveBriefings().then(setBriefings).catch(() => {});
     api.getLiveAgenda().then(setAgenda).catch(() => {});
     api.getSettings?.().then(setSettings).catch(() => {});
-    api
-      .listHarnessCommands(null)
-      .then((res) => {
-        if (res?.commands?.length) setHarnessCommands(res.commands);
-      })
-      .catch(() => {});
-
     const unsubs: (() => void)[] = [];
     let cancelled = false;
     (async () => {
@@ -391,6 +400,11 @@ export function ActiveRecordingView({
   const sendMessage = async (rawText: string) => {
     const trimmed = rawText.trim();
     if ((!trimmed && attachments.length === 0) || thinking) return;
+    if (!route.view) {
+      setErr("Не удалось определить получателя. Проверьте выбор модели.");
+      void route.refresh();
+      return;
+    }
     setErr(null);
     setInput("");
     const filesToSend = [...attachments];
@@ -425,10 +439,13 @@ export function ActiveRecordingView({
     setLiveTools([]);
     chatScroll.scrollToBottom();
     try {
-      await api.askLiveAssistant(finalPrompt, filesToSend);
+      await api.askLiveAssistant(finalPrompt, filesToSend, route.view.revision);
       const fresh = await api.getLiveChat().catch(() => null);
       if (fresh) setChat(fresh);
     } catch (e) {
+      void route.refresh();
+      setInput((cur) => cur || rawText);
+      setAttachments((cur) => cur.length ? cur : filesToSend);
       setErr(String(e));
     } finally {
       setThinking(false);
@@ -986,7 +1003,7 @@ export function ActiveRecordingView({
           </div>
         )}
 
-        <div className="flex items-end gap-1.5 rounded-xl border border-border/70 bg-surface px-2.5 py-1.5 focus-within:border-accent/60 focus-within:ring-2 focus-within:ring-accent/20">
+        <div className="@container flex items-end gap-1.5 rounded-xl border border-border/70 bg-surface px-2.5 py-1.5 focus-within:border-accent/60 focus-within:ring-2 focus-within:ring-accent/20">
           <Tooltip>
             <TooltipTrigger asChild>
               <button
@@ -1018,6 +1035,7 @@ export function ActiveRecordingView({
             </TooltipContent>
           </Tooltip>
 
+          <MeetingModel route={route} variant="live" busy={thinking} />
           <textarea
             ref={inputRef}
             rows={1}
@@ -1047,8 +1065,8 @@ export function ActiveRecordingView({
                 sendMessage(input).catch(() => {});
               }
             }}
-            placeholder="Спросите ассистента или введите / для команд…"
-            className="max-h-28 min-h-[26px] flex-1 resize-none bg-transparent py-0.5 text-xs text-foreground outline-none placeholder:text-muted"
+            placeholder="Спросите ассистента…" title="Введите / для команд"
+            className="max-h-28 min-h-[26px] min-w-0 flex-1 resize-none bg-transparent py-0.5 text-xs text-foreground outline-none placeholder:truncate placeholder:text-muted"
           />
 
           <Button
@@ -1289,7 +1307,7 @@ export function ActiveRecordingView({
       {/* Стеклянная шапка текущей записи */}
       <header className="meet-glass-panel shrink-0 border-b border-border/70 px-5 py-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 flex-1 items-center gap-3">
+          <div className="flex min-w-0 flex-1 items-center gap-3 max-[600px]:basis-full">
             <MeetRingMark variant="ring" size={34} recording glow alt="Идёт запись" />
             <div className="min-w-0 flex-1">
               <input
@@ -1403,11 +1421,11 @@ export function ActiveRecordingView({
                   size="sm"
                   variant="secondary"
                   onClick={() => api.openLiveHud().catch(() => {})}
-                  className="h-8 gap-1.5 rounded-xl px-3 text-xs"
+                  className="h-8 gap-1.5 rounded-xl px-3 text-xs max-[480px]:px-2"
                 >
                   <Sparkles className="h-3.5 w-3.5 text-accent" />
-                  <span>Плавающий HUD</span>
-                  <ExternalLink className="h-3 w-3 text-muted" />
+                  <span className="max-[480px]:sr-only">Плавающий HUD</span>
+                  <ExternalLink className="h-3 w-3 text-muted max-[480px]:hidden" />
                 </Button>
               </TooltipTrigger>
               <TooltipContent side="bottom">
