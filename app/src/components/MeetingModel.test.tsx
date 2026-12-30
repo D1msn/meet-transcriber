@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { api } from "../lib/ipc";
 import type { MeetingRoute } from "../lib/types";
@@ -80,6 +80,23 @@ it("doesn't show the old meeting when the active id changes", async () => {
   rerender(<Test id={null} />);
   expect(screen.queryByText(/local-alias/)).toBeNull();
   expect(await screen.findByText("По умолчанию")).toBeVisible();
+});
+
+it("ignores a refresh from a dialog that belonged to the previous live session", async () => {
+  vi.mocked(api.meetingRoute)
+    .mockResolvedValueOnce(view)
+    .mockResolvedValueOnce({ ...view, revision: "hud", model: "idle-model" });
+  const { result, rerender } = renderHook(
+    (session: string | null) => useMeetingRoute(null, session),
+    { initialProps: "old" as string | null },
+  );
+  await waitFor(() => expect(result.current.view?.model).toBe("local-alias"));
+  const stale = result.current.refresh;
+  rerender(null);
+  await waitFor(() => expect(result.current.view?.model).toBe("idle-model"));
+  await act(stale);
+  expect(api.meetingRoute).toHaveBeenCalledTimes(2);
+  expect(result.current.view?.revision).toBe("hud");
 });
 
 it("offers trust only for HTTPS origins, with no userinfo, path, query or fragment", () => {

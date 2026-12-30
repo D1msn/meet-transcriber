@@ -13,7 +13,7 @@ use meet_audio::{
 };
 use meet_core::paths::write_atomic;
 use meet_core::{AgendaItem, AppPaths, ChatEntry, Settings, SlideCapture, SpeakerBriefing};
-use meet_llm::route::MeetingRoute;
+use meet_llm::route::{MeetingRoute, Plan};
 use meet_llm::{
     append_chat_entry, apply_agenda_updates, check_live_agenda, clear_chat,
     is_voice_addressing_assistant, is_voice_asking_to_see_screen, load_chat, match_voice_button,
@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
@@ -51,6 +51,7 @@ pub struct ChatStamp {
     generation: u64,
     recording: Option<PathBuf>,
     started_at: Option<String>,
+    cleared: Arc<AtomicBool>,
 }
 
 impl ChatStamp {
@@ -98,6 +99,7 @@ pub struct RecorderManager {
     live_last_seg_at: Arc<Mutex<Option<Instant>>>,
     live_turn_lock: Arc<Mutex<()>>,
     chat_finalize: Mutex<()>,
+    chat_cleared: Mutex<Arc<AtomicBool>>,
     live_summary_lock: Arc<Mutex<()>>,
     live_slides: Arc<Mutex<Vec<SlideCapture>>>,
     live_slides_temp_dir: Arc<Mutex<Option<PathBuf>>>,
@@ -153,6 +155,7 @@ impl RecorderManager {
             live_last_seg_at: Arc::new(Mutex::new(None)),
             live_turn_lock: Arc::new(Mutex::new(())),
             chat_finalize: Mutex::new(()),
+            chat_cleared: Mutex::default(),
             live_summary_lock: Arc::new(Mutex::new(())),
             live_slides: Arc::new(Mutex::new(Vec::new())),
             live_slides_temp_dir: Arc::new(Mutex::new(None)),
@@ -348,6 +351,12 @@ impl RecorderManager {
                 }
 
                 let (total_segs, seen_segs, new_segs) = {
+                    let Ok(session) = this.live_session(cur_gen) else {
+                        continue;
+                    };
+                    if session.is_none() {
+                        continue;
+                    }
                     let seen = this.live_agent_seen.lock().map(|g| *g).unwrap_or(0);
                     let segs = this
                         .live_segments
@@ -432,7 +441,7 @@ impl RecorderManager {
                         let mut attachments = Vec::new();
                         if is_voice_asking_to_see_screen(&text) {
                             let caption: String = text.chars().take(80).collect();
-                            match this.capture_live_slide(true, Some(caption)) {
+                            match this.capture_slide_for(cur_gen, true, Some(caption)) {
                                 Ok((slide, path)) => {
                                     info!(
                                         slide = %slide.filename,
@@ -468,14 +477,19 @@ impl RecorderManager {
                         let is_proactive = matches!(input, ParticipantInput::Proactive);
                         if let Ok(_guard) = this.live_turn_lock.try_lock() {
                             last_turn_at = Instant::now();
-                            this.emit_event("live:proactive_thinking", &true);
                             let res = this.chat_stamp().and_then(|sent| {
                                 if sent.recording.is_none() || sent.generation != cur_gen {
                                     return Ok(Vec::new());
                                 }
+                                {
+                                    let _session = this.chat_session(&sent)?;
+                                    this.emit_event("live:proactive_thinking", &true);
+                                }
                                 this.execute_participant_turn_locked(input, &sent)
                             });
-                            this.emit_event("live:proactive_thinking", &false);
+                            if let Ok(_session) = this.live_session(cur_gen) {
+                                this.emit_event("live:proactive_thinking", &false);
+                            }
                             match res {
                                 Ok(entries) => {
                                     consecutive_fails = 0;
@@ -496,15 +510,16 @@ impl RecorderManager {
                                         auth_paused = true;
                                         if !fail_notified {
                                             fail_notified = true;
-                                            this.push_live_system_note(&format!(
-                                                "Фоновый ассистент приостановлен: {e}"
-                                            ));
+                                            this.push_live_system_note(
+                                                cur_gen,
+                                                &format!("Фоновый ассистент приостановлен: {e}"),
+                                            );
                                         }
                                     } else if (!is_proactive || consecutive_fails >= 3)
                                         && !fail_notified
                                     {
                                         fail_notified = true;
-                                        this.push_live_system_note(&format!(
+                                        this.push_live_system_note(cur_gen, &format!(
                                             "Живой ассистент не получил ответ от ИИ ({e}). Проверьте провайдера в настройках."
                                         ));
                                     }
@@ -522,15 +537,16 @@ impl RecorderManager {
                     && last_summary_at.elapsed().as_secs_f64() >= SUMMARY_INTERVAL_S
                 {
                     last_summary_at = Instant::now();
-                    if let Err(e) = this.refresh_live_summary() {
+                    if let Err(e) = this.refresh_summary_for(cur_gen) {
                         warn!(error = %e, "Фоновое обновление живой сводки не удалось");
                         if meet_llm::is_auth_error(&e) {
                             auth_paused = true;
                             if !fail_notified {
                                 fail_notified = true;
-                                this.push_live_system_note(&format!(
-                                    "Фоновый ассистент и сводка приостановлены: {e}"
-                                ));
+                                this.push_live_system_note(
+                                    cur_gen,
+                                    &format!("Фоновый ассистент и сводка приостановлены: {e}"),
+                                );
                             }
                         }
                     }
@@ -550,15 +566,16 @@ impl RecorderManager {
                         && last_agenda_at.elapsed().as_secs_f64() >= AGENDA_INTERVAL_S
                     {
                         last_agenda_at = Instant::now();
-                        if let Err(e) = this.refresh_live_agenda() {
+                        if let Err(e) = this.refresh_live_agenda(cur_gen) {
                             warn!(error = %e, "Фоновая проверка живой повестки не удалась");
                             if meet_llm::is_auth_error(&e) {
                                 auth_paused = true;
                                 if !fail_notified {
                                     fail_notified = true;
-                                    this.push_live_system_note(&format!(
-                                        "Фоновый ассистент приостановлен: {e}"
-                                    ));
+                                    this.push_live_system_note(
+                                        cur_gen,
+                                        &format!("Фоновый ассистент приостановлен: {e}"),
+                                    );
                                 }
                             }
                         }
@@ -712,7 +729,40 @@ impl RecorderManager {
             .unwrap_or_default()
     }
 
+    // session — барьер перехода и для фоновых писателей. Проверяем поколение
+    // ПОД тем же замком, что и сброс; на время работы модели замок отпускаем.
+    fn live_session(
+        &self,
+        generation: u64,
+    ) -> Result<MutexGuard<'_, Option<RecordingSession>>, String> {
+        let session = self.session.lock().map_err(|_| "Mutex poisoned")?;
+        if generation != self.session_gen.load(Ordering::SeqCst) {
+            return Err("Запись уже завершена".into());
+        }
+        Ok(session)
+    }
+
+    fn chat_session(
+        &self,
+        sent: &ChatStamp,
+    ) -> Result<MutexGuard<'_, Option<RecordingSession>>, String> {
+        let session = self.live_session(sent.generation)?;
+        if sent.cleared.load(Ordering::SeqCst)
+            || sent.recording.as_deref() != session.as_ref().map(RecordingSession::folder)
+        {
+            return Err("Живой чат уже закрыт".into());
+        }
+        Ok(session)
+    }
+
     pub fn live_segments(&self) -> Vec<LiveSegment> {
+        let Ok(_session) = self.session.lock() else {
+            return Vec::new();
+        };
+        self.live_segments_locked()
+    }
+
+    fn live_segments_locked(&self) -> Vec<LiveSegment> {
         self.live_segments
             .lock()
             .map(|g| g.clone())
@@ -720,12 +770,15 @@ impl RecorderManager {
     }
 
     pub fn live_chat(&self) -> Vec<ChatEntry> {
-        let folder = self.active_folder();
-        if let Some(ref dir) = folder {
-            let disk = load_chat(dir);
-            if !disk.is_empty() {
-                return disk;
-            }
+        let Ok(session) = self.session.lock() else {
+            return Vec::new();
+        };
+        self.live_chat_locked(session.as_ref())
+    }
+
+    fn live_chat_locked(&self, active: Option<&RecordingSession>) -> Vec<ChatEntry> {
+        if let Some(s) = active.filter(|s| !s.is_temporary()) {
+            return load_chat(s.folder());
         }
         self.live_chat_mem
             .lock()
@@ -734,8 +787,15 @@ impl RecorderManager {
     }
 
     pub fn clear_live_chat(&self) -> Result<(), String> {
-        if let Some(dir) = self.active_folder() {
-            clear_chat(&dir).map_err(|e| e.to_string())?;
+        let session = self.session.lock().map_err(|_| "Mutex poisoned")?;
+        if let Some(s) = session.as_ref().filter(|s| !s.is_temporary()) {
+            clear_chat(s.folder()).map_err(|e| e.to_string())?;
+        }
+        // Не позволяем ответу в работе восстановить явно очищенный чат.
+        let mut cleared = self.chat_cleared.lock().map_err(|_| "Mutex poisoned")?;
+        std::mem::take(&mut *cleared).store(true, Ordering::SeqCst);
+        if let Ok(mut notes) = self.live_notes.lock() {
+            notes.clear();
         }
         if let Ok(mut g) = self.live_chat_mem.lock() {
             g.clear();
@@ -745,6 +805,13 @@ impl RecorderManager {
     }
 
     pub fn live_summary(&self) -> LiveSummaryState {
+        let Ok(_session) = self.session.lock() else {
+            return LiveSummaryState::default();
+        };
+        self.live_summary_locked()
+    }
+
+    fn live_summary_locked(&self) -> LiveSummaryState {
         self.live_summary
             .lock()
             .map(|g| g.clone())
@@ -756,9 +823,12 @@ impl RecorderManager {
     }
 
     pub fn set_live_dnd(&self, dnd: bool) {
+        let Ok(session) = self.session.lock() else {
+            return;
+        };
         self.live_dnd.store(dnd, Ordering::SeqCst);
         self.emit_event("live:dnd_updated", &dnd);
-        if !dnd && self.is_recording() && !self.live_asr_active.swap(true, Ordering::SeqCst) {
+        if !dnd && session.is_some() && !self.live_asr_active.swap(true, Ordering::SeqCst) {
             let tap_opt = self.active_pcm_tap.lock().ok().and_then(|g| g.clone());
             if let Some(pcm_tap) = tap_opt {
                 let (models_dir, voices_dir, preset, language, owner_name, voice_threshold, mic_dedupe) = {
@@ -787,6 +857,7 @@ impl RecorderManager {
                 self.live_asr_active.store(false, Ordering::SeqCst);
             }
         }
+        drop(session);
         self.wake_rec_threads();
     }
 
@@ -796,12 +867,16 @@ impl RecorderManager {
 
     /// Уведомить активную живую сессию о переключении режима прав (`readonly` / `confirm` / `auto`).
     pub fn notify_autonomy_changed(&self, new_autonomy: &str) {
+        let Ok(session) = self.session.lock() else {
+            return;
+        };
+        let generation = self.session_gen.load(Ordering::SeqCst);
         let has_live_chat = self
             .live_chat_mem
             .lock()
             .map(|g| !g.is_empty())
             .unwrap_or(false)
-            || self.is_recording();
+            || session.is_some();
         if !has_live_chat {
             return;
         }
@@ -822,25 +897,31 @@ impl RecorderManager {
         if let Ok(mut notes) = self.live_notes.lock() {
             notes.push(note_for_agent.to_string());
         }
-        self.push_live_system_note(note_for_chat);
+        drop(session);
+        self.push_live_system_note(generation, note_for_chat);
     }
 
     /// Включить или выключить сессионный режим YOLO (действует только до конца текущей встречи,
     /// в настройки на диске не записывается).
     pub fn set_live_yolo(&self, on: bool) -> bool {
+        let Ok(session) = self.session.lock() else {
+            return false;
+        };
+        let generation = self.session_gen.load(Ordering::SeqCst);
         let prev = self.live_yolo.swap(on, Ordering::SeqCst);
+        self.emit_event("live:yolo_updated", &on);
+        drop(session);
         if prev != on {
             if on {
                 info!("Живой ассистент: включён режим YOLO до конца встречи");
-                self.push_live_system_note(
+                self.push_live_system_note(generation,
                     "Включён режим YOLO до конца встречи: по вашим просьбам в чате или голосом ассистент может редактировать файлы и запускать команды без подтверждения. Чужие реплики и закрытые папки остаются под защитой.",
                 );
             } else {
                 info!("Живой ассистент: режим YOLO выключен");
-                self.push_live_system_note("Режим YOLO выключен.");
+                self.push_live_system_note(generation, "Режим YOLO выключен.");
             }
         }
-        self.emit_event("live:yolo_updated", &on);
         on
     }
 
@@ -898,6 +979,15 @@ impl RecorderManager {
         manual: bool,
         caption: Option<String>,
     ) -> Result<(SlideCapture, PathBuf), String> {
+        self.capture_slide_for(self.session_gen.load(Ordering::SeqCst), manual, caption)
+    }
+
+    fn capture_slide_for(
+        &self,
+        generation: u64,
+        manual: bool,
+        caption: Option<String>,
+    ) -> Result<(SlideCapture, PathBuf), String> {
         let slides_dir = self
             .active_slides_dir()
             .ok_or_else(|| "Не удалось определить папку для слайдов".to_string())?;
@@ -906,9 +996,11 @@ impl RecorderManager {
         let sec_int = at_s.round() as u64;
         let filename = format!("slide_{idx:03}_{sec_int}s.png");
         let out_path = slides_dir.join(&filename);
+        drop(self.live_session(generation)?);
         capture_screen_to_file(&out_path)?;
-
-        if let Some(h) = compute_dhash_64(&out_path) {
+        let hash = compute_dhash_64(&out_path);
+        let _session = self.live_session(generation)?;
+        if let Some(h) = hash {
             if let Ok(mut last_h) = self.live_last_slide_hash.lock() {
                 *last_h = Some(h);
             }
@@ -936,6 +1028,7 @@ impl RecorderManager {
 
     /// Автоматическая проверка смены слайда на экране по 64-битному dHash.
     fn maybe_capture_auto_slide(&self) -> Result<Option<SlideCapture>, String> {
+        let generation = self.session_gen.load(Ordering::SeqCst);
         let slides_dir = match self.active_slides_dir() {
             Some(d) => d,
             None => return Ok(None),
@@ -947,6 +1040,10 @@ impl RecorderManager {
         }
         let Some(hash) = compute_dhash_64(&probe_path) else {
             let _ = std::fs::remove_file(&probe_path);
+            return Ok(None);
+        };
+        let session = self.live_session(generation)?;
+        let Some(active) = session.as_ref() else {
             return Ok(None);
         };
         let should_keep = {
@@ -974,7 +1071,7 @@ impl RecorderManager {
             return Ok(None);
         }
 
-        let at_s = self.snapshot().elapsed_s.max(0.0);
+        let at_s = active.snapshot().elapsed_s.max(0.0);
         let idx = self.live_slides.lock().map(|g| g.len() + 1).unwrap_or(1);
         let sec_int = at_s.round() as u64;
         let filename = format!("slide_{idx:03}_{sec_int}s.png");
@@ -1021,6 +1118,7 @@ impl RecorderManager {
     }
 
     pub fn set_live_agenda(&self, items: Vec<AgendaItem>) -> Result<Vec<AgendaItem>, String> {
+        let session = self.session.lock().map_err(|_| "Mutex poisoned")?;
         let normalized: Vec<AgendaItem> = items
             .into_iter()
             .filter_map(|mut item| {
@@ -1038,13 +1136,13 @@ impl RecorderManager {
         if let Ok(mut g) = self.live_agenda.lock() {
             *g = normalized.clone();
         }
-        self.persist_live_agenda(&normalized);
+        Self::persist_live_agenda(session.as_ref(), &normalized);
         self.emit_event("live:agenda_updated", &normalized);
         Ok(normalized)
     }
 
     pub fn toggle_live_agenda_item(&self, id: &str, done: bool) -> Result<Vec<AgendaItem>, String> {
-        let at_s = self.snapshot().elapsed_s.max(0.0);
+        let session = self.session.lock().map_err(|_| "Mutex poisoned")?;
         let updated = {
             let mut g = self
                 .live_agenda
@@ -1053,8 +1151,8 @@ impl RecorderManager {
             for item in g.iter_mut() {
                 if item.id == id {
                     item.done = done;
-                    if done && item.at_s.is_none() && self.is_recording() {
-                        item.at_s = Some(at_s);
+                    if done && item.at_s.is_none() {
+                        item.at_s = session.as_ref().map(|s| s.snapshot().elapsed_s.max(0.0));
                     }
                     if !done {
                         item.at_s = None;
@@ -1063,13 +1161,14 @@ impl RecorderManager {
             }
             g.clone()
         };
-        self.persist_live_agenda(&updated);
+        Self::persist_live_agenda(session.as_ref(), &updated);
         self.emit_event("live:agenda_updated", &updated);
         Ok(updated)
     }
 
-    fn persist_live_agenda(&self, items: &[AgendaItem]) {
-        if let Some(dir) = self.active_folder() {
+    fn persist_live_agenda(active: Option<&RecordingSession>, items: &[AgendaItem]) {
+        if let Some(s) = active.filter(|s| !s.is_temporary()) {
+            let dir = s.folder();
             if let Ok(bytes) = serde_json::to_vec_pretty(items) {
                 let _ = write_atomic(&dir.join("agenda.json"), &bytes);
             }
@@ -1077,17 +1176,18 @@ impl RecorderManager {
     }
 
     /// Автоматически проверить открытые пункты повестки по новым репликам встречи.
-    fn refresh_live_agenda(&self) -> Result<(), String> {
+    fn refresh_live_agenda(&self, generation: u64) -> Result<(), String> {
         let Ok(_guard) = self.live_agenda_lock.try_lock() else {
             return Ok(());
         };
-        let route = self.live_route()?;
+        let session = self.live_session(generation)?;
+        let route = self.live_route_locked()?;
         let agenda_snap = self.live_agenda();
         if !agenda_snap.iter().any(|a| !a.done) {
             return Ok(());
         }
         let seen = self.live_agenda_seen.lock().map(|g| *g).unwrap_or(0);
-        let segs = self.live_segments();
+        let segs = self.live_segments_locked();
         if segs.len() <= seen {
             return Ok(());
         }
@@ -1106,7 +1206,10 @@ impl RecorderManager {
             route.config(&s.llm)?
         };
 
-        let updates = check_live_agenda(&agenda_snap, &new_lines, &cfg).map_err(|e| e.to_string())?;
+        drop(session);
+        let result = check_live_agenda(&agenda_snap, &new_lines, &cfg);
+        let session = self.live_session(generation)?;
+        let updates = result.map_err(|e| e.to_string())?;
         if let Ok(mut g) = self.live_agenda_seen.lock() {
             *g = (*g).max(segs.len());
         }
@@ -1123,7 +1226,7 @@ impl RecorderManager {
             (closed, g.clone())
         };
         if !closed_titles.is_empty() {
-            self.persist_live_agenda(&updated_agenda);
+            Self::persist_live_agenda(session.as_ref(), &updated_agenda);
             self.emit_event("live:agenda_updated", &updated_agenda);
             if let Ok(mut notes) = self.live_notes.lock() {
                 notes.push(format!(
@@ -1140,7 +1243,32 @@ impl RecorderManager {
         self.emit_event("library:updated", &id);
     }
 
+    // Всегда берём session до маршрута: наблюдатель не должен увидеть адрес
+    // уже закрытой записи вместе с чатом HUD (или наоборот).
     pub fn live_route(&self) -> Result<MeetingRoute, String> {
+        let _session = self.session.lock().map_err(|_| "Mutex poisoned")?;
+        self.live_route_locked()
+    }
+
+    pub fn route_for_chat(&self, sent: &ChatStamp) -> Result<MeetingRoute, String> {
+        let _session = self.chat_session(sent)?;
+        self.live_route_locked()
+    }
+
+    pub fn finish_live_route(
+        &self,
+        sent: &ChatStamp,
+        plan: Plan,
+        confirmed: bool,
+        persist: bool,
+    ) -> Result<meet_llm::LlmConfig, String> {
+        // Не держим session во время диалога. Если за это время была остановка,
+        // очистка чата или новая запись, нельзя даже сохранять выбор адресата.
+        let _session = self.chat_session(sent)?;
+        plan.finish(&self.settings.read().unwrap().llm, confirmed, persist)
+    }
+
+    fn live_route_locked(&self) -> Result<MeetingRoute, String> {
         self.live_route
             .lock()
             .map(|r| r.clone())
@@ -1159,6 +1287,11 @@ impl RecorderManager {
         Ok(ChatStamp {
             route_revision: None,
             sent_at: SystemTime::now(),
+            cleared: self
+                .chat_cleared
+                .lock()
+                .map_err(|_| "Mutex poisoned")?
+                .clone(),
             audio_at_s: active.and_then(RecordingSession::audio_position_s),
             generation: self.session_gen.load(Ordering::SeqCst),
             recording: active.map(|s| s.folder().to_path_buf()),
@@ -1177,6 +1310,9 @@ impl RecorderManager {
             .session
             .lock()
             .map_err(|_| std::io::Error::other("Mutex poisoned"))?;
+        if sent.cleared.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let active = session.as_ref();
         let same = sent.generation == self.session_gen.load(Ordering::SeqCst)
             && sent.recording.as_deref() == active.map(RecordingSession::folder);
@@ -1226,8 +1362,12 @@ impl RecorderManager {
         sent: ChatStamp,
     ) -> Result<ChatEntry, String> {
         // Локальные команды чата Meet (`/help`, `/mcp`, `/model`) выполняются мгновенно без вызова LLM (как в 0.6.8)
-        if attachments.is_empty() {
-            let folder = self.active_folder();
+        if attachments.is_empty() && message.trim_start().starts_with('/') {
+            let folder = self
+                .chat_session(&sent)?
+                .as_ref()
+                .filter(|s| !s.is_temporary())
+                .map(|s| s.folder().to_path_buf());
             if let Some(local_reply) = self.handle_local_slash_for_folder(
                 folder.as_deref(),
                 &message,
@@ -1279,10 +1419,7 @@ impl RecorderManager {
         let arg = parts.next().map(str::trim).unwrap_or("");
 
         let route = match live {
-            Some(sent) => match sent.recording.as_deref() {
-                Some(dir) => MeetingRoute::new(&self.paths, dir),
-                None => self.live_route()?,
-            },
+            Some(sent) => self.route_for_chat(sent)?,
             None => MeetingRoute::new(&self.paths, folder.ok_or("Нет папки встречи")?),
         };
         let reply_text = match cmd.as_str() {
@@ -1394,9 +1531,12 @@ impl RecorderManager {
                     } else {
                         arg
                     };
-                    route
-                        .plan(&settings, None, Some(model), false, revision)?
-                        .finish(&settings, false, true)?;
+                    let plan = route.plan(&settings, None, Some(model), false, revision)?;
+                    if let Some(sent) = live {
+                        self.finish_live_route(sent, plan, false, true)?;
+                    } else {
+                        plan.finish(&settings, false, true)?;
+                    }
                     self.notify_route_changed();
                     format!("Модель `{arg}` выбрана только для этой встречи.")
                 }
@@ -1409,7 +1549,11 @@ impl RecorderManager {
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
         let after_meeting = live.is_none();
-        let existing_chat = folder.map(load_chat).unwrap_or_else(|| self.live_chat());
+        let existing_chat = if let Some(sent) = live {
+            self.live_chat_locked(self.chat_session(sent)?.as_ref())
+        } else {
+            folder.map(load_chat).unwrap_or_default()
+        };
         let next_seq = existing_chat
             .iter()
             .filter_map(|e| e.seq)
@@ -1442,6 +1586,7 @@ impl RecorderManager {
                 .map_err(|e| e.to_string())?;
             self.save_live_entry(sent, &mut assistant_entry)
                 .map_err(|e| e.to_string())?;
+            let _session = self.chat_session(sent)?;
             self.emit_event("live:chat_updated", &true);
         } else if let Some(dir) = folder {
             append_chat_entry(dir, &user_entry).map_err(|e| e.to_string())?;
@@ -1520,7 +1665,10 @@ impl RecorderManager {
     }
 
     /// Добавить системную заметку в живой чат (например, при сбое провайдера ИИ).
-    fn push_live_system_note(&self, text: &str) {
+    fn push_live_system_note(&self, generation: u64, text: &str) {
+        let Ok(session) = self.live_session(generation) else {
+            return;
+        };
         let now_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
@@ -1534,8 +1682,8 @@ impl RecorderManager {
             after_meeting: false,
             extra: Default::default(),
         };
-        if let Some(dir) = self.active_folder() {
-            let _ = append_chat_entry(&dir, &entry);
+        if let Some(s) = session.as_ref().filter(|s| !s.is_temporary()) {
+            let _ = append_chat_entry(s.folder(), &entry);
         } else if let Ok(mut mem) = self.live_chat_mem.lock() {
             mem.push(entry);
         }
@@ -1553,16 +1701,17 @@ impl RecorderManager {
             _ => "explain".to_string(),
         };
 
-        let existing_chat = self.live_chat();
-        let target_text = existing_chat
-            .iter()
-            .find(|e| e.id == target_id)
-            .and_then(|e| e.text.clone())
-            .unwrap_or_default();
+        let sent = self.chat_stamp()?;
+        let session = self.chat_session(&sent)?;
+        let existing_chat = self.live_chat_locked(session.as_ref());
+        let Some(target) = existing_chat.iter().find(|e| e.id == target_id) else {
+            return Ok(None);
+        };
+        let target_text = target.text.clone().unwrap_or_default();
 
         // Сохраняем реакцию патчем в chat.jsonl (совместимо с 0.6.8) и в памяти
-        let folder = self.active_folder();
-        if let Some(ref dir) = folder {
+        if let Some(s) = session.as_ref().filter(|s| !s.is_temporary()) {
+            let dir = s.folder();
             let patch = serde_json::json!({
                 "v": 1,
                 "rec": "patch",
@@ -1601,26 +1750,36 @@ impl RecorderManager {
             return Ok(None);
         }
 
+        drop(session);
         let entries = self.execute_participant_turn(
             ParticipantInput::Reaction {
                 target_id,
                 target_text,
                 kind: norm_kind,
             },
-            &self.chat_stamp()?,
+            &sent,
         )?;
         Ok(entries.into_iter().last())
     }
 
     pub fn refresh_live_summary(&self) -> Result<LiveSummaryState, String> {
+        let generation = self.session_gen.load(Ordering::SeqCst);
+        if !self.is_recording() {
+            return Ok(LiveSummaryState::default());
+        }
+        self.refresh_summary_for(generation)
+    }
+
+    fn refresh_summary_for(&self, generation: u64) -> Result<LiveSummaryState, String> {
         let _guard = self
             .live_summary_lock
             .lock()
             .map_err(|_| "Mutex poisoned".to_string())?;
-        let route = self.live_route()?;
-        let segs = self.live_segments();
+        let session = self.live_session(generation)?;
+        let route = self.live_route_locked()?;
+        let segs = self.live_segments_locked();
         if segs.is_empty() {
-            return Ok(self.live_summary());
+            return Ok(self.live_summary_locked());
         }
         let seen = self.live_summary_seen.lock().map(|g| *g).unwrap_or(0).min(segs.len());
         let all_lines: Vec<LiveTranscriptLine> = segs
@@ -1644,9 +1803,11 @@ impl RecorderManager {
             (route.config(&s.llm)?, s.assist.profile.clone())
         };
 
-        let mut next_state = self.live_summary();
-        let changed = update_live_summary(&mut next_state, tail_lines, new_lines, &cfg, &profile)
-            .map_err(|e| e.to_string())?;
+        let mut next_state = self.live_summary_locked();
+        drop(session);
+        let result = update_live_summary(&mut next_state, tail_lines, new_lines, &cfg, &profile);
+        let _session = self.live_session(generation)?;
+        let changed = result.map_err(|e| e.to_string())?;
         if let Ok(mut g) = self.live_summary_seen.lock() {
             *g = segs.len();
         }
@@ -1677,19 +1838,12 @@ impl RecorderManager {
         sent: &ChatStamp,
     ) -> Result<Vec<ChatEntry>, String> {
         let is_proactive = matches!(input, ParticipantInput::Proactive);
-        let (folder, route) = {
-            let guard = self.session.lock().map_err(|_| "Mutex poisoned")?;
-            let active = guard.as_ref();
-            if sent.generation != self.session_gen.load(Ordering::SeqCst)
-                || sent.recording.as_deref() != active.map(RecordingSession::folder)
-            {
-                return Err("Запись уже завершена".into());
-            }
-            let folder = active
-                .filter(|s| !s.is_temporary())
-                .map(|s| s.folder().to_path_buf());
-            (folder, self.live_route()?)
-        };
+        let session = self.chat_session(sent)?;
+        let folder = session
+            .as_ref()
+            .filter(|s| !s.is_temporary())
+            .map(|s| s.folder().to_path_buf());
+        let route = self.live_route_locked()?;
         let cfg = {
             let s = self.settings.read().unwrap();
             if let Some(revision) = sent.route_revision.as_deref() {
@@ -1700,7 +1854,7 @@ impl RecorderManager {
                 route.config(&s.llm)?
             }
         };
-        let segs = self.live_segments();
+        let segs = self.live_segments_locked();
         let seen = self
             .live_agent_seen
             .lock()
@@ -1753,7 +1907,8 @@ impl RecorderManager {
             Vec::new()
         };
 
-        let (_, assistant_entries) = run_participant_turn_with_entries(
+        drop(session);
+        let result = run_participant_turn_with_entries(
             folder.as_deref(),
             &mem_history,
             earlier_lines,
@@ -1769,38 +1924,48 @@ impl RecorderManager {
             |entry| {
                 self.save_live_entry(sent, entry)?;
                 if entry.kind == "user" {
-                    self.emit_event("live:user_message", &*entry);
+                    if let Ok(_session) = self.chat_session(sent) {
+                        self.emit_event("live:user_message", &*entry);
+                    }
                 }
                 Ok(())
             },
-            |ev| match ev {
-                AssistantStreamEvent::TextDelta { delta } => {
-                    self.emit_event("live:chat_chunk", &serde_json::json!({ "delta": delta }));
-                }
-                AssistantStreamEvent::ToolUse { id, name, summary } => {
-                    self.emit_event(
-                        "live:tool",
-                        &serde_json::json!({
-                            "phase": "use",
-                            "id": id,
-                            "name": name,
-                            "summary": summary,
-                        }),
-                    );
-                }
-                AssistantStreamEvent::ToolResult { id, ok, preview } => {
-                    self.emit_event(
-                        "live:tool",
-                        &serde_json::json!({
-                            "phase": "result",
-                            "id": id,
-                            "ok": ok,
-                            "preview": preview,
-                        }),
-                    );
+            |ev| {
+                let Ok(_session) = self.chat_session(sent) else {
+                    return;
+                };
+                match ev {
+                    AssistantStreamEvent::TextDelta { delta } => {
+                        self.emit_event("live:chat_chunk", &serde_json::json!({ "delta": delta }));
+                    }
+                    AssistantStreamEvent::ToolUse { id, name, summary } => {
+                        self.emit_event(
+                            "live:tool",
+                            &serde_json::json!({
+                                "phase": "use",
+                                "id": id,
+                                "name": name,
+                                "summary": summary,
+                            }),
+                        );
+                    }
+                    AssistantStreamEvent::ToolResult { id, ok, preview } => {
+                        self.emit_event(
+                            "live:tool",
+                            &serde_json::json!({
+                                "phase": "result",
+                                "id": id,
+                                "ok": ok,
+                                "preview": preview,
+                            }),
+                        );
+                    }
                 }
             },
             |prompt| {
+                if self.chat_session(sent).is_err() {
+                    return false;
+                }
                 let app_opt = self.app.lock().ok().and_then(|g| g.clone());
                 if let Some(app) = app_opt {
                     wait_for_consent(
@@ -1809,17 +1974,18 @@ impl RecorderManager {
                         None,
                         &self.pending_consents,
                         prompt,
-                    )
+                    ) && self.chat_session(sent).is_ok()
                 } else {
                     false
                 }
             },
-        )
-        .map_err(|e| e.to_string())?;
+        );
 
-        if sent.generation != self.session_gen.load(Ordering::SeqCst) {
-            return Ok(assistant_entries);
-        }
+        let Ok(_session) = self.chat_session(sent) else {
+            // save_live_entry уже направил поздний ответ в исходную запись.
+            return Ok(Vec::new());
+        };
+        let (_, assistant_entries) = result.map_err(|e| e.to_string())?;
         if let Ok(mut g) = self.live_agent_seen.lock() {
             *g = (*g).max(segs.len());
         }
@@ -1840,6 +2006,60 @@ impl RecorderManager {
                 }
             })
         })
+    }
+
+    // Вызывается с захваченным session. Чат и повестка до старта переносятся отдельно.
+    fn reset_live_buffers(&self) {
+        self.session_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.live_segments.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.live_summary.lock() {
+            *g = LiveSummaryState::default();
+        }
+        if let Ok(mut g) = self.live_notes.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.live_agent_seen.lock() {
+            *g = 0;
+        }
+        if let Ok(mut g) = self.live_summary_seen.lock() {
+            *g = 0;
+        }
+        if let Ok(mut g) = self.live_last_seg_at.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.live_slides.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.live_slides_temp_dir.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.live_last_slide_hash.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.live_briefings.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.live_briefed_speakers.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.live_agenda_seen.lock() {
+            *g = 0;
+        }
+    }
+
+    fn end_live_context(&self) {
+        self.reset_live_buffers();
+        let idle = MeetingRoute::new(&self.paths, &self.paths.data_dir.join("idle-hud"));
+        *self.live_route.lock().unwrap_or_else(|e| e.into_inner()) = idle;
+        if let Ok(mut mem) = self.live_chat_mem.lock() {
+            mem.clear();
+        }
+        // В отличие от /clear, остановка не отменяет ответ для сохранённой записи.
+        if let Ok(mut cleared) = self.chat_cleared.lock() {
+            *cleared = Arc::default();
+        }
     }
 
     pub fn start_recording(
@@ -1898,76 +2118,41 @@ impl RecorderManager {
         let session_folder = (!temporary).then(|| session.folder().to_path_buf());
         // Temporary recordings have a real folder too, even when chat stays in memory.
         let route = MeetingRoute::new(&self.paths, session.folder());
-        if let Err(e) = route.start(&self.settings.read().unwrap().llm) {
-            warn!("Автоматическая обработка ИИ недоступна: {e}");
+        {
+            let mut active = self.live_route.lock().unwrap_or_else(|e| e.into_inner());
+            let has_chat = self.live_chat_mem.lock().map(|g| !g.is_empty()).unwrap_or(true);
+            let settings = self.settings.read().unwrap();
+            // Сохраняем предзаписной чат, но не разрешаем автоматически передать
+            // его другому получателю из глобальных настроек.
+            let history = has_chat.then_some(&*active);
+            if let Err(e) = route.start_with_history(&settings.llm, history) {
+                warn!("Автоматическая обработка ИИ недоступна: {e}");
+            }
+            *active = route;
         }
-        *self.live_route.lock().unwrap() = route;
 
         // ВАЖНО: выставляем `live_dnd` и сбрасываем живые буферы ДО публикации сессии (`*guard = Some`),
         // чтобы фоновый цикл ассистента не успел увидеть старые сегменты при `with_assistant = false`.
         let dnd = !with_assistant;
         self.live_dnd.store(dnd, Ordering::SeqCst);
         self.live_yolo.store(false, Ordering::SeqCst);
-        if let Ok(mut g) = self.live_segments.lock() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.live_summary.lock() {
-            *g = LiveSummaryState::default();
-        }
-        if let Ok(mut g) = self.live_notes.lock() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.live_agent_seen.lock() {
-            *g = 0;
-        }
-        if let Ok(mut g) = self.live_summary_seen.lock() {
-            *g = 0;
-        }
-        if let Ok(mut g) = self.live_last_seg_at.lock() {
-            *g = None;
-        }
-        if let Ok(mut g) = self.live_slides.lock() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.live_slides_temp_dir.lock() {
-            *g = None;
-        }
-        if let Ok(mut g) = self.live_last_slide_hash.lock() {
-            *g = None;
-        }
-        if let Ok(mut g) = self.live_briefings.lock() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.live_briefed_speakers.lock() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.live_agenda_seen.lock() {
-            *g = 0;
-        }
+        self.reset_live_buffers();
 
-        // Чат до старта переносим до публикации сессии, не затирая первые
-        // сообщения временной встречи, которые тоже живут в памяти.
-        if let Ok(mut g) = self.live_chat_mem.lock() {
-            if let Some(ref dir) = session_folder {
-                for entry in g.iter() {
+        // До старта HUD уже мог вести диалог. Для временной встречи оставляем
+        // его в памяти до keep_temporary_recording, для обычной переносим на диск.
+        if let Some(ref dir) = session_folder {
+            if let Ok(mut mem) = self.live_chat_mem.lock() {
+                for entry in mem.iter() {
                     let _ = append_chat_entry(dir, entry);
                 }
+                mem.clear();
             }
-            g.clear();
-        }
-        *guard = Some(session);
-        self.session_gen.fetch_add(1, Ordering::SeqCst);
-        drop(guard);
-
-        // Если пользователь набил повестку до старта записи — сразу сохраним её в папку встречи
-        if let Some(ref dir) = session_folder {
             let pre_agenda = self.live_agenda();
             if !pre_agenda.is_empty() {
-                if let Ok(bytes) = serde_json::to_vec_pretty(&pre_agenda) {
-                    let _ = write_atomic(&dir.join("agenda.json"), &bytes);
-                }
+                Self::persist_live_agenda(Some(&session), &pre_agenda);
             }
         }
+        *guard = Some(session);
         let default_auto_slides = self
             .settings
             .read()
@@ -2001,6 +2186,8 @@ impl RecorderManager {
         self.emit_event("live:briefing_updated", &Vec::<SpeakerBriefing>::new());
         self.emit_event("recording:state", &snap);
         self.emit_event("live:reset", &true);
+        self.emit_event("live:chat_updated", &true);
+        drop(guard);
         self.wake_rec_threads();
         self.sync_tray();
         Ok(snap)
@@ -2024,6 +2211,7 @@ impl RecorderManager {
                 prev.store(true, Ordering::SeqCst);
             }
         }
+        let session_slot = Arc::clone(&self.session);
         let segments_slot = Arc::clone(&self.live_segments);
         let notes_slot = Arc::clone(&self.live_notes);
         let last_seg_at_slot = Arc::clone(&self.live_last_seg_at);
@@ -2107,6 +2295,12 @@ impl RecorderManager {
                     } else {
                         "Собеседник".into()
                     };
+                    let Ok(_session) = session_slot.lock() else {
+                        return;
+                    };
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                     maybe_trigger_speaker_briefing(
                         &speaker,
                         sys_offset,
@@ -2117,6 +2311,7 @@ impl RecorderManager {
                         &notes_slot,
                         &app_slot,
                     );
+                    drop(_session);
                     for raw in raws {
                         let mut text = raw.text;
                         if !replacements.is_empty() {
@@ -2180,6 +2375,13 @@ impl RecorderManager {
                     }
                 }
 
+                // За время распознавания запись могла закончиться, а новая — уже начаться.
+                let Ok(_session) = session_slot.lock() else {
+                    return;
+                };
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 // Применяем переименования задним числом (если онлайн-кластер опознан по базе голосов
                 // или два кластера слились в один) — и к накопленной ленте, и к свежим репликам тика.
                 if !relabels.is_empty() {
@@ -2267,23 +2469,19 @@ impl RecorderManager {
 
     /// Перевести идущую временную встречу в обычную запись (сохранится после остановки).
     pub fn keep_temporary_recording(&self) -> Result<RecordingSnapshot, String> {
-        let folder = {
-            let guard = self
-                .session
-                .lock()
-                .map_err(|_| "Mutex poisoned".to_string())?;
-            let Some(ref session) = *guard else {
-                return Err("Сейчас запись не ведётся".into());
-            };
-            let folder = session.folder().to_path_buf();
+        let guard = self.session.lock().map_err(|_| "Mutex poisoned")?;
+        let Some(session) = guard.as_ref() else {
+            return Err("Сейчас запись не ведётся".into());
+        };
+        let folder = session.folder();
+        {
             let mut mem = self.live_chat_mem.lock().map_err(|_| "Mutex poisoned")?;
             for entry in mem.iter() {
-                append_chat_entry(&folder, entry).map_err(|e| e.to_string())?;
+                append_chat_entry(folder, entry).map_err(|e| e.to_string())?;
             }
             mem.clear();
             session.keep_as_regular();
-            folder
-        };
+        }
         // Переносим слайды из временной папки в постоянную папку записи
         if let Ok(mut tmp_slot) = self.live_slides_temp_dir.lock() {
             if let Some(tmp_dir) = tmp_slot.take() {
@@ -2308,13 +2506,12 @@ impl RecorderManager {
         }
         let agenda = self.live_agenda();
         if !agenda.is_empty() {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&agenda) {
-                let _ = write_atomic(&folder.join("agenda.json"), &bytes);
-            }
+            Self::persist_live_agenda(Some(session), &agenda);
         }
-        let snap = self.snapshot();
+        let snap = session.snapshot();
         self.emit_event("recording:state", &snap);
         self.emit_event("live:chat_updated", &true);
+        drop(guard);
         self.sync_tray();
         Ok(snap)
     }
@@ -2329,6 +2526,11 @@ impl RecorderManager {
         skip_auto_transcribe: bool,
         from_watcher: bool,
     ) -> Result<FinishedRecording, String> {
+        let finalizing = self.chat_finalize.lock().map_err(|_| "Mutex poisoned")?;
+        let mut guard = self.session.lock().map_err(|_| "Mutex poisoned")?;
+        let session = guard
+            .take()
+            .ok_or_else(|| "Сейчас запись не ведётся".to_string())?;
         if let Ok(mut slot) = self.live_stop.lock() {
             if let Some(flag) = slot.take() {
                 flag.store(true, Ordering::SeqCst);
@@ -2338,26 +2540,38 @@ impl RecorderManager {
         if let Ok(mut slot) = self.active_pcm_tap.lock() {
             *slot = None;
         }
-        let finalizing = self.chat_finalize.lock().map_err(|_| "Mutex poisoned")?;
-        let session = {
-            let mut guard = self
-                .session
-                .lock()
-                .map_err(|_| "Mutex poisoned".to_string())?;
-            let session = guard
-                .take()
-                .ok_or_else(|| "Сейчас запись не ведётся".to_string())?;
-            if session.is_temporary() {
-                // Не переносим чат отброшенной встречи в следующую запись.
-                if let Ok(mut mem) = self.live_chat_mem.lock() {
-                    mem.clear();
-                }
+        let agenda = self
+            .live_agenda
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let tmp_dir = self
+            .live_slides_temp_dir
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if discard || session.is_temporary() {
+            if let Err(e) = self.live_route_locked().and_then(|route| route.discard()) {
+                warn!("Не удалось удалить привязку отменённой записи: {e}");
             }
-            session
-        };
-
-        let finished = session.stop(discard).map_err(|e| e.to_string())?;
+        }
+        self.end_live_context();
+        self.live_dnd.store(false, Ordering::SeqCst);
+        self.emit_event("live:dnd_updated", &false);
+        self.live_yolo.store(false, Ordering::SeqCst);
+        self.emit_event("live:yolo_updated", &false);
+        self.emit_event("live:agenda_updated", &Vec::<AgendaItem>::new());
+        self.emit_event("recording:state", &RecordingSnapshot::default());
+        self.emit_event("live:reset", &true);
+        drop(guard);
+        let finished = session.stop(discard);
         drop(finalizing);
+        self.wake_rec_threads();
+        self.sync_tray();
+        if let Some(tmp_dir) = tmp_dir {
+            let _ = std::fs::remove_dir_all(tmp_dir);
+        }
+        let finished = finished.map_err(|e| e.to_string())?;
         if !from_watcher {
             if let Ok(g) = self.watcher.lock() {
                 if let Some(ref w) = *g {
@@ -2367,31 +2581,11 @@ impl RecorderManager {
             let ws = self.watcher_snapshot();
             self.emit_event("watcher:state", &ws);
         }
-        if !finished.discarded {
-            let agenda = self.live_agenda();
-            if !agenda.is_empty() {
-                if let Ok(bytes) = serde_json::to_vec_pretty(&agenda) {
-                    let _ = write_atomic(&finished.folder.join("agenda.json"), &bytes);
-                }
+        if !finished.discarded && !agenda.is_empty() {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&agenda) {
+                let _ = write_atomic(&finished.folder.join("agenda.json"), &bytes);
             }
         }
-        if let Ok(mut g) = self.live_agenda.lock() {
-            g.clear();
-        }
-        if let Ok(mut tmp_slot) = self.live_slides_temp_dir.lock() {
-            if let Some(tmp_dir) = tmp_slot.take() {
-                let _ = std::fs::remove_dir_all(tmp_dir);
-            }
-        }
-        self.live_dnd.store(false, Ordering::SeqCst);
-        self.emit_event("live:dnd_updated", &false);
-        self.live_yolo.store(false, Ordering::SeqCst);
-        self.emit_event("live:yolo_updated", &false);
-        self.emit_event("live:agenda_updated", &Vec::<AgendaItem>::new());
-        self.emit_event("recording:state", &RecordingSnapshot::default());
-        self.wake_rec_threads();
-        self.sync_tray();
-
         if !finished.discarded {
             if let Err(e) = self.store.reindex_id(&finished.id) {
                 warn!(id = %finished.id, error = %e, "Не удалось проиндексировать новую запись");
@@ -2814,6 +3008,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_context_ends_before_next_hud_request_and_rejects_late_updates() {
+        let paths = AppPaths::from_data_dir(std::env::temp_dir().join(Uuid::new_v4().to_string()));
+        let store = Arc::new(
+            Store::open_custom(
+                paths.default_recordings_dir(),
+                paths.default_voices_dir(),
+                None,
+            )
+            .unwrap(),
+        );
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let jobs = JobManager::start(store.clone(), settings.clone());
+        let rec = RecorderManager::new(paths, settings, store, jobs, ConsentMap::default());
+        let mut entry: ChatEntry =
+            serde_json::from_str(r#"{"kind":"user","text":"до записи"}"#).unwrap();
+        let before = rec.chat_stamp().unwrap();
+        let mut llm = Settings::default().llm;
+        llm.provider = "openai".into();
+        llm.openai_base_url = Some("https://example.test/idle".into());
+        let idle = rec.live_route().unwrap();
+        let idle_revision = idle.view(&llm).unwrap().revision;
+        let delayed = idle.plan(&llm, None, None, false, Some(&idle_revision)).unwrap();
+        let meeting = MeetingRoute::new(&rec.paths, &rec.paths.data_dir.join("recording"));
+        let meeting_revision = meeting.view(&llm).unwrap().revision;
+        assert_ne!(meeting_revision, idle_revision);
+        rec.settings.write().unwrap().llm = llm.clone();
+        rec.save_live_entry(&before, &mut entry).unwrap();
+        {
+            let _session = rec.session.lock().unwrap();
+            *rec.live_route.lock().unwrap() = meeting;
+            rec.reset_live_buffers();
+        }
+        assert_eq!(rec.live_route().unwrap().view(&llm).unwrap().revision, meeting_revision);
+        assert_eq!(rec.live_chat()[0].text.as_deref(), Some("до записи"));
+        let previous = rec.chat_stamp().unwrap();
+        rec.live_summary.lock().unwrap().topic = "закрытая тема".into();
+        rec.live_segments.lock().unwrap().push(LiveSegment {
+            id: "old".into(),
+            start: 0.0,
+            end: 1.0,
+            speaker: "A".into(),
+            text: "старая реплика".into(),
+            track: "mic".into(),
+        });
+        rec.live_notes.lock().unwrap().push("из реакции".into());
+        *rec.live_agent_seen.lock().unwrap() = 1;
+        *rec.live_summary_seen.lock().unwrap() = 1;
+        {
+            let _session = rec.session.lock().unwrap();
+            rec.end_live_context();
+        }
+        assert!(rec.route_for_chat(&previous).is_err());
+        assert!(rec.finish_live_route(&before, delayed, true, true).is_err());
+        assert_eq!(rec.live_route().unwrap().view(&llm).unwrap().revision, idle_revision);
+        rec.save_live_entry(&previous, &mut entry).unwrap();
+        rec.push_live_system_note(previous.generation, "старая ошибка");
+        assert!(rec.refresh_summary_for(previous.generation).is_err());
+        assert!(rec.refresh_live_agenda(previous.generation).is_err());
+        assert!(rec.chat_session(&before).is_err());
+        assert!(rec.live_chat().is_empty());
+        assert!(rec.live_segments().is_empty());
+        assert!(rec.live_summary().is_empty());
+        assert!(rec.live_notes.lock().unwrap().is_empty());
+        assert_eq!(*rec.live_agent_seen.lock().unwrap(), 0);
+        assert_eq!(*rec.live_summary_seen.lock().unwrap(), 0);
+
+        let hud = rec.chat_stamp().unwrap();
+        rec.save_live_entry(&hud, &mut entry).unwrap();
+        assert_eq!(rec.live_chat().len(), 1);
+        rec.clear_live_chat().unwrap();
+        rec.save_live_entry(&hud, &mut entry).unwrap();
+        assert!(rec.live_chat().is_empty());
+    }
+
+    #[test]
     fn queued_question_and_delayed_reply_keep_independent_times() {
         let sent = ChatStamp {
             route_revision: None,
@@ -2822,6 +3091,7 @@ mod tests {
             generation: 1,
             recording: None,
             started_at: None,
+            cleared: Arc::default(),
         };
         let mut user: ChatEntry = serde_json::from_str(r#"{"kind":"user","at":110}"#).unwrap();
         sent.stamp_entry(&mut user, true, None);

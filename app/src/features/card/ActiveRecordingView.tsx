@@ -1,3 +1,4 @@
+import { useLiveContext } from "../../hooks/useLiveContext";
 import { MeetingModel, useMeetingRoute } from "../../components/MeetingModel";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -160,6 +161,7 @@ export function ActiveRecordingView({
   const [copiedFeed, setCopiedFeed] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const route = useMeetingRoute(null, rec?.id);
+  const live = useLiveContext();
   const [err, setErr] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -192,15 +194,15 @@ export function ActiveRecordingView({
   }, [rec.id, rec.title]);
 
   useEffect(() => {
-    api.getLiveSegments().then(setSegments).catch(() => {});
-    api.getLiveChat().then(setChat).catch(() => {});
-    api.getLiveSummary().then(setLiveSummary).catch(() => {});
-    api.getLiveYolo().then(setYolo).catch(() => {});
-    api.getLiveDnd().then(setDnd).catch(() => {});
-    api.getLiveSlides().then(setSlides).catch(() => {});
-    api.getLiveAutoSlides().then(setAutoSlides).catch(() => {});
-    api.getLiveBriefings().then(setBriefings).catch(() => {});
-    api.getLiveAgenda().then(setAgenda).catch(() => {});
+    api.getLiveSegments().then(live.guard(setSegments)).catch(() => {});
+    api.getLiveChat().then(live.guard(setChat)).catch(() => {});
+    api.getLiveSummary().then(live.guard(setLiveSummary)).catch(() => {});
+    api.getLiveYolo().then(live.guard(setYolo)).catch(() => {});
+    api.getLiveDnd().then(live.guard(setDnd)).catch(() => {});
+    api.getLiveSlides().then(live.guard(setSlides)).catch(() => {});
+    api.getLiveAutoSlides().then(live.guard(setAutoSlides)).catch(() => {});
+    api.getLiveBriefings().then(live.guard(setBriefings)).catch(() => {});
+    api.getLiveAgenda().then(live.guard(setAgenda)).catch(() => {});
     api.getSettings?.().then(setSettings).catch(() => {});
     const unsubs: (() => void)[] = [];
     let cancelled = false;
@@ -220,6 +222,18 @@ export function ActiveRecordingView({
           );
         });
         const uReset = await listen("live:reset", () => {
+          live.reset();
+          setErr(null);
+          setInput("");
+          setAttachments([]);
+          setThinking(false);
+          setSummaryBusy(false);
+          setCapturingSlide(false);
+          setClearChatOpen(false);
+          setStopTempOpen(false);
+          setDiscardOpen(false);
+          setYoloConfirmOpen(false);
+          setAgenda([]);
           setSegments([]);
           setChat([]);
           setLiveSummary(null);
@@ -231,7 +245,7 @@ export function ActiveRecordingView({
           setConsents([]);
           setProactiveThinking(false);
           setYolo(false);
-          api.getLiveAgenda().then(setAgenda).catch(() => {});
+          api.getLiveAgenda().then(live.guard(setAgenda)).catch(() => {});
         });
         const uYolo = await listen<boolean>("live:yolo_updated", (e) => {
           setYolo(Boolean(e.payload));
@@ -266,7 +280,7 @@ export function ActiveRecordingView({
           setStreamingText("");
           setPendingUserMsg(null);
           setLiveTools([]);
-          api.getLiveChat().then(setChat).catch(() => {});
+          api.getLiveChat().then(live.guard(setChat)).catch(() => {});
         });
         const uSummary = await listen<LiveSummaryState>("live:summary_updated", (e) => {
           if (e.payload) setLiveSummary(e.payload);
@@ -358,9 +372,10 @@ export function ActiveRecordingView({
 
     return () => {
       cancelled = true;
+      live.reset();
       unsubs.forEach((fn) => fn());
     };
-  }, []);
+  }, [live]);
 
   const patchSettings = async (patch: Record<string, unknown>) => {
     const updated = await api.patchSettings(patch).catch(() => null);
@@ -398,6 +413,7 @@ export function ActiveRecordingView({
   };
 
   const sendMessage = async (rawText: string) => {
+    const active = live.capture();
     const trimmed = rawText.trim();
     if ((!trimmed && attachments.length === 0) || thinking) return;
     if (!route.view) {
@@ -440,23 +456,26 @@ export function ActiveRecordingView({
     chatScroll.scrollToBottom();
     try {
       await api.askLiveAssistant(finalPrompt, filesToSend, route.view.revision);
-      const fresh = await api.getLiveChat().catch(() => null);
-      if (fresh) setChat(fresh);
+      if (active()) await api.getLiveChat().then(live.guard(setChat)).catch(() => {});
     } catch (e) {
+      if (!active()) return;
       void route.refresh();
       setInput((cur) => cur || rawText);
       setAttachments((cur) => cur.length ? cur : filesToSend);
       setErr(String(e));
     } finally {
-      setThinking(false);
-      setPendingUserMsg(null);
-      setStreamingText("");
-      setLiveTools([]);
+      if (active()) {
+        setThinking(false);
+        setPendingUserMsg(null);
+        setStreamingText("");
+        setLiveTools([]);
+      }
     }
   };
 
   const handleClickButton = async (label: string) => {
-    if (thinking) return;
+    const active = live.capture();
+    if (thinking || !route.view) return;
     setErr(null);
     setPendingUserMsg({
       id: `optimistic-btn-${Date.now()}`,
@@ -470,20 +489,23 @@ export function ActiveRecordingView({
     setStreamingText("");
     setLiveTools([]);
     try {
-      await api.clickLiveButton(label);
-      const fresh = await api.getLiveChat().catch(() => null);
-      if (fresh) setChat(fresh);
+      await api.clickLiveButton(label, route.view.revision);
+      if (active()) await api.getLiveChat().then(live.guard(setChat)).catch(() => {});
     } catch (e) {
+      if (!active()) return;
       setErr(String(e));
     } finally {
-      setThinking(false);
-      setPendingUserMsg(null);
-      setStreamingText("");
-      setLiveTools([]);
+      if (active()) {
+        setThinking(false);
+        setPendingUserMsg(null);
+        setStreamingText("");
+        setLiveTools([]);
+      }
     }
   };
 
   const handleReact = async (id: string, kind: "up" | "down" | "explain") => {
+    const active = live.capture();
     setErr(null);
     if (kind === "explain") {
       setThinking(true);
@@ -491,14 +513,16 @@ export function ActiveRecordingView({
     }
     try {
       await api.reactLiveMessage(id, kind);
-      const fresh = await api.getLiveChat().catch(() => null);
-      if (fresh) setChat(fresh);
+      if (active()) await api.getLiveChat().then(live.guard(setChat)).catch(() => {});
     } catch (e) {
+      if (!active()) return;
       setErr(String(e));
     } finally {
-      if (kind === "explain") {
-        setThinking(false);
-        setStreamingText("");
+      if (active()) {
+        if (kind === "explain") {
+          setThinking(false);
+          setStreamingText("");
+        }
       }
     }
   };
@@ -510,31 +534,38 @@ export function ActiveRecordingView({
   };
 
   const handleRefreshSummary = async () => {
+    const active = live.capture();
     if (summaryBusy) return;
     setSummaryBusy(true);
     try {
       const st = await api.refreshLiveSummary();
-      setLiveSummary(st);
+      if (active()) setLiveSummary(st);
     } catch (e) {
+      if (!active()) return;
       setErr(String(e));
     } finally {
-      setSummaryBusy(false);
+      if (active()) {
+        setSummaryBusy(false);
+      }
     }
   };
 
   const handlePickAttachment = async () => {
+    const active = live.capture();
     const path = await api.pickChatAttachment().catch(() => null);
-    if (path && !attachments.includes(path)) {
+    if (active() && path && !attachments.includes(path)) {
       setAttachments((prev) => [...prev, path]);
     }
   };
 
   const handleCaptureScreen = async () => {
+    const active = live.capture();
     if (capturingSlide) return;
     setCapturingSlide(true);
     setErr(null);
     try {
       const res = await api.captureLiveSlide(null);
+      if (!active()) return;
       setSlides((prev) =>
         prev.some((s) => s.id === res.slide.id) ? prev : [...prev, res.slide],
       );
@@ -545,9 +576,12 @@ export function ActiveRecordingView({
       setMobileTab("chat");
       setTimeout(() => inputRef.current?.focus(), 40);
     } catch (e) {
+      if (!active()) return;
       setErr(String(e));
     } finally {
-      setCapturingSlide(false);
+      if (active()) {
+        setCapturingSlide(false);
+      }
     }
   };
 
@@ -559,15 +593,16 @@ export function ActiveRecordingView({
 
   const handleSaveAgenda = (items: AgendaItem[]) => {
     setAgenda(items);
-    api.setLiveAgenda(items).then(setAgenda).catch(() => {});
+    api.setLiveAgenda(items).then(live.guard(setAgenda)).catch(() => {});
   };
 
   const handleToggleAgenda = (id: string, done: boolean) => {
     setAgenda((prev) => prev.map((it) => (it.id === id ? { ...it, done } : it)));
-    api.toggleLiveAgendaItem(id, done).then(setAgenda).catch(() => {});
+    api.toggleLiveAgendaItem(id, done).then(live.guard(setAgenda)).catch(() => {});
   };
 
   const handlePaste = async (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const active = live.capture();
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of Array.from(items)) {
@@ -577,12 +612,13 @@ export function ActiveRecordingView({
         if (!file) continue;
         const reader = new FileReader();
         reader.onload = async () => {
+          if (!active()) return;
           const result = typeof reader.result === "string" ? reader.result : "";
           const base64 = result.includes(",") ? result.split(",")[1] : result;
           if (!base64) return;
           const ext = item.type.split("/")[1]?.split(";")[0] || "png";
           const saved = await api.savePastedImage(rec.id, base64, ext).catch(() => null);
-          if (saved) setAttachments((prev) => [...prev, saved]);
+          if (active() && saved) setAttachments((prev) => [...prev, saved]);
         };
         reader.readAsDataURL(file);
         return;
@@ -1035,7 +1071,7 @@ export function ActiveRecordingView({
             </TooltipContent>
           </Tooltip>
 
-          <MeetingModel route={route} variant="live" busy={thinking} />
+          <MeetingModel key={rec?.id ?? "idle-hud"} route={route} variant="live" busy={thinking} />
           <textarea
             ref={inputRef}
             rows={1}
@@ -1176,7 +1212,7 @@ export function ActiveRecordingView({
                 variant={yolo ? "destructive" : "ghost"}
                 onClick={() => {
                   if (yolo) {
-                    api.setLiveYolo(false).then(setYolo).catch(() => {});
+                    api.setLiveYolo(false).then(live.guard(setYolo)).catch(() => {});
                   } else {
                     setYoloConfirmOpen(true);
                   }
@@ -1593,8 +1629,7 @@ export function ActiveRecordingView({
         destructive
         onConfirm={async () => {
           setClearChatOpen(false);
-          await api.clearLiveChat().catch(() => {});
-          setChat([]);
+          await api.clearLiveChat().then(live.guard(() => setChat([]))).catch(() => {});
         }}
       />
 
@@ -1621,8 +1656,7 @@ export function ActiveRecordingView({
         destructive
         onConfirm={async () => {
           setYoloConfirmOpen(false);
-          const next = await api.setLiveYolo(true).catch(() => false);
-          setYolo(next);
+          await api.setLiveYolo(true).then(live.guard(setYolo)).catch(() => {});
         }}
       />
     </div>

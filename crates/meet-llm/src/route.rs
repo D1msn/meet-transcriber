@@ -186,15 +186,58 @@ impl MeetingRoute {
     }
     /// Call only for a newly created recording (not when opening an old one).
     pub fn start(&self, settings: &LlmSettings) -> Result<(), String> {
+        self.start_with_history(settings, None)
+    }
+    /// A pre-recording conversation may be carried into this recording. It is not
+    /// permission to pass that conversation to a different configured recipient.
+    pub fn start_with_history(
+        &self,
+        settings: &LlmSettings,
+        history: Option<&Self>,
+    ) -> Result<(), String> {
         let _lock = WRITE.lock().map_err(|_| STORAGE)?;
         if self.read()?.is_some() {
             // Never replace an existing binding when a second process observes the same folder.
             return Ok(());
         }
-        self.save(&binding(
+        let next = binding(
             &configured(settings),
             matches!(settings.provider.trim(), "auto" | ""),
-        ))
+        );
+        if let Some(source) = history {
+            let previous = source.read()?.ok_or(CHANGED)?;
+            if previous.recipient != next.recipient {
+                return Err(CHANGED.into());
+            }
+        }
+        self.save(&next)
+    }
+    /// Only for an active recording being discarded, never for a saved meeting.
+    pub fn discard(&self) -> Result<(), String> {
+        let _lock = WRITE.lock().map_err(|_| STORAGE)?;
+        match fs::remove_file(&self.0) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(STORAGE.into()),
+        }
+    }
+    /// A concurrent switch in another window must not retarget a queued first message.
+    pub fn revision_after_binding(
+        &self,
+        settings: &LlmSettings,
+        cfg: &LlmConfig,
+    ) -> Result<String, String> {
+        let _lock = WRITE.lock().map_err(|_| STORAGE)?;
+        let guard = cfg.guard.as_ref().ok_or(CHANGED)?;
+        if guard.route.0 != self.0 {
+            return Err(CHANGED.into());
+        }
+        guard.check(cfg)?;
+        let view = self.view(settings)?;
+        if view.blocked || !view.bound {
+            return Err(CHANGED.into());
+        }
+        Ok(view.revision)
     }
     pub fn view(&self, settings: &LlmSettings) -> Result<RouteView, String> {
         let mut cfg = configured(settings);
@@ -532,6 +575,42 @@ mod tests {
             .unwrap()
             .model
             .is_none());
+    }
+
+    #[test]
+    fn prechat_does_not_authorize_another_recipient_or_inherit_the_hud_model() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::from_data_dir(tmp.path());
+        let route = |name: &str| MeetingRoute::new(&paths, &tmp.path().join(name));
+        let hud = route("idle-hud");
+        let recording = route("first");
+        let same = route("second");
+        let mut a = server("https://example.test/a");
+        let b = server("https://example.test/b");
+        assert!(recording.start_with_history(&b, Some(&hud)).is_err());
+        hud.start(&a).unwrap();
+        a.model = Some("recording-model".into());
+        same.start_with_history(&a, Some(&hud)).unwrap();
+        assert_eq!(same.config(&a).unwrap().model, a.model);
+        assert!(hud.config(&a).unwrap().model.is_none());
+        assert!(recording.start_with_history(&b, Some(&hud)).is_err());
+        let ask = || recording.plan(&b, None, None, false, None).unwrap();
+        assert!(ask().prompt.is_some());
+        assert!(ask().finish(&b, false, true).is_err());
+        assert!(recording.config(&b).is_err());
+        let allowed = ask().finish(&b, true, true).unwrap();
+        assert!(recording.revision_after_binding(&b, &allowed).is_ok());
+        assert!(recording.revision_after_binding(&a, &allowed).is_err());
+        recording
+            .plan(&a, Some("openai"), None, false, None)
+            .unwrap()
+            .finish(&a, true, true)
+            .unwrap();
+        assert!(recording.revision_after_binding(&a, &allowed).is_err());
+        recording.discard().unwrap();
+        assert!(!recording.view(&a).unwrap().bound);
+        assert!(hud.config(&a).is_ok());
+        assert!(same.config(&a).is_ok());
     }
 
     #[test]

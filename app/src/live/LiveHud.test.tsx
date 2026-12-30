@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui/tooltip";
 import { LiveHud } from "./LiveHud";
@@ -50,8 +50,14 @@ const mockApi = vi.hoisted(() => ({
   respondAssistantConsent: vi.fn(),
 }));
 
+const subscriptions = vi.hoisted(() => new Map<string, Set<() => void>>());
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn().mockResolvedValue(() => {}),
+  listen: vi.fn(async (name: string, callback: () => void) => {
+    const handlers = subscriptions.get(name) ?? new Set();
+    subscriptions.set(name, handlers);
+    handlers.add(callback);
+    return () => handlers.delete(callback);
+  }),
 }));
 
 vi.mock("../lib/ipc", () => ({
@@ -61,6 +67,7 @@ vi.mock("../lib/ipc", () => ({
 describe("LiveHud E2E interactions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    subscriptions.clear();
     Object.defineProperty(window, "matchMedia", {
       writable: true,
       value: vi.fn().mockReturnValue({ matches: false }),
@@ -159,6 +166,31 @@ describe("LiveHud E2E interactions", () => {
     });
   });
 
+  it("drops delayed chat, summary and a cancelled question across live resets", async () => {
+    let finishChat!: (value: unknown) => void;
+    let finishSummary!: (value: unknown) => void;
+    let cancel!: (error: string) => void;
+    mockApi.getLiveChat.mockImplementationOnce(() => new Promise((resolve) => { finishChat = resolve; }));
+    mockApi.getLiveSummary.mockImplementationOnce(() => new Promise((resolve) => { finishSummary = resolve; }));
+    mockApi.askLiveAssistant.mockImplementationOnce(() => new Promise((_, reject) => { cancel = reject; }));
+    render(<TooltipProvider><LiveHud /></TooltipProvider>);
+    const input = await screen.findByPlaceholderText(/команды и навыки/i);
+    await waitFor(() => expect(subscriptions.get("live:reset")?.size).toBe(2));
+    fireEvent.change(input, { target: { value: "Старая встреча" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(mockApi.askLiveAssistant).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      subscriptions.get("live:reset")!.forEach((fn) => fn());
+      cancel("Старая отмена");
+      finishChat([{ id: "old", kind: "user", text: "Старый чат", at: 80 }]);
+      finishSummary({ topic: "Старая тема", points: [], decisions: [], tasks: [], open_questions: [] });
+    });
+    expect(screen.queryByText(/Старая встреча|Старая отмена|Старый чат|Старая тема/)).toBeNull();
+    expect(input).toHaveValue("");
+    expect(input).not.toBeDisabled();
+    expect(screen.queryByText("Проверь SMDEV-123 по ClickHouse")).toBeNull();
+  });
+
   it("opens in wide mode by default, shows combined summary in chat, and renders optimistic user message", async () => {
     let resolveAsk!: (v: unknown) => void;
     mockApi.askLiveAssistant.mockImplementation(
@@ -184,7 +216,7 @@ describe("LiveHud E2E interactions", () => {
     expect(screen.getByTitle(/Модель в ответе: live-model/)).toHaveTextContent("live-model • 1,0 с");
     const btnCheck = screen.getByRole("button", { name: "Да, проверь" });
     fireEvent.click(btnCheck);
-    await waitFor(() => expect(mockApi.clickLiveButton).toHaveBeenCalledWith("Да, проверь"));
+    await waitFor(() => expect(mockApi.clickLiveButton).toHaveBeenCalledWith("Да, проверь", "test-route"));
 
     // 2. Реакция «Полезно»
     fireEvent.click(screen.getByRole("button", { name: "Полезно" }));

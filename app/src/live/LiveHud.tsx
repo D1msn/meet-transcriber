@@ -1,3 +1,4 @@
+import { useLiveContext } from "../hooks/useLiveContext";
 import { MeetingModel, useMeetingRoute } from "../components/MeetingModel";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -233,6 +234,7 @@ export function LiveHud() {
   const [stopTempOpen, setStopTempOpen] = useState(false);
   const [clearChatOpen, setClearChatOpen] = useState(false);
   const route = useMeetingRoute(null, rec?.id);
+  const live = useLiveContext();
   const [err, setErr] = useState<string | null>(null);
   const [feedWidth, setFeedWidth] = useState<number>(loadFeedWidth);
   const [resizingFeed, setResizingFeed] = useState(false);
@@ -303,14 +305,14 @@ export function LiveHud() {
         }
       })
       .catch(() => {});
-    api.getRecordingStatus().then(setRec).catch(() => {});
-    api.getLiveSegments().then(setSegments).catch(() => {});
-    api.getLiveChat().then(setChat).catch(() => {});
-    api.getLiveSummary().then(setLiveSummary).catch(() => {});
-    api.getLiveYolo().then(setYolo).catch(() => {});
-    api.getLiveDnd().then(setDnd).catch(() => {});
-    api.getLiveBriefings().then(setBriefings).catch(() => {});
-    api.getLiveAgenda().then(setAgenda).catch(() => {});
+    api.getRecordingStatus().then(live.guard(setRec)).catch(() => {});
+    api.getLiveSegments().then(live.guard(setSegments)).catch(() => {});
+    api.getLiveChat().then(live.guard(setChat)).catch(() => {});
+    api.getLiveSummary().then(live.guard(setLiveSummary)).catch(() => {});
+    api.getLiveYolo().then(live.guard(setYolo)).catch(() => {});
+    api.getLiveDnd().then(live.guard(setDnd)).catch(() => {});
+    api.getLiveBriefings().then(live.guard(setBriefings)).catch(() => {});
+    api.getLiveAgenda().then(live.guard(setAgenda)).catch(() => {});
     const unsubs: (() => void)[] = [];
     let cancelled = false;
     (async () => {
@@ -330,6 +332,18 @@ export function LiveHud() {
           );
         });
         const u4 = await listen("live:reset", () => {
+          live.reset();
+          setErr(null);
+          setInput("");
+          setAttachments([]);
+          setThinking(false);
+          setSummaryBusy(false);
+          setCapturingSlide(false);
+          setClearChatOpen(false);
+          setStopTempOpen(false);
+          setDiscardOpen(false);
+          setYoloConfirmOpen(false);
+          setAgenda([]);
           setSegments([]);
           setChat([]);
           setLiveSummary(null);
@@ -340,7 +354,7 @@ export function LiveHud() {
           setProactiveThinking(false);
           setYolo(false);
           setBriefings([]);
-          api.getLiveAgenda().then(setAgenda).catch(() => {});
+          api.getLiveAgenda().then(live.guard(setAgenda)).catch(() => {});
         });
         const u4prot = await listen<boolean>("hud:protected_updated", (e) => {
           setProtectedMode(Boolean(e.payload));
@@ -369,7 +383,7 @@ export function LiveHud() {
           setStreamingText("");
           setPendingUserMsg(null);
           setLiveTools([]);
-          api.getLiveChat().then(setChat).catch(() => {});
+          api.getLiveChat().then(live.guard(setChat)).catch(() => {});
         });
         const u5sum = await listen<LiveSummaryState>("live:summary_updated", (e) => {
           if (e.payload) setLiveSummary(e.payload);
@@ -444,10 +458,11 @@ export function LiveHud() {
 
     return () => {
       cancelled = true;
+      live.reset();
       mq.removeEventListener?.("change", onMqChange);
       unsubs.forEach((f) => f());
     };
-  }, []);
+  }, [live]);
 
   // Перетаскиваемый разделитель ширины колонки живой расшифровки в wide-режиме
   useEffect(() => {
@@ -529,13 +544,15 @@ export function LiveHud() {
   };
 
   const attachFile = async () => {
+    const active = live.capture();
     const picked = await api.pickChatAttachment().catch(() => null);
-    if (picked && !attachments.includes(picked)) {
+    if (active() && picked && !attachments.includes(picked)) {
       setAttachments((prev) => [...prev, picked]);
     }
   };
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const active = live.capture();
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of Array.from(items)) {
@@ -546,12 +563,13 @@ export function LiveHud() {
         const ext = item.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
         const reader = new FileReader();
         reader.onload = async () => {
+          if (!active()) return;
           if (typeof reader.result !== "string") return;
           try {
             const saved = await api.savePastedImage(null, reader.result, ext);
-            setAttachments((prev) => (prev.includes(saved) ? prev : [...prev, saved]));
+            if (active()) setAttachments((prev) => (prev.includes(saved) ? prev : [...prev, saved]));
           } catch (ex) {
-            setErr(String(ex));
+            if (active()) setErr(String(ex));
           }
         };
         reader.readAsDataURL(blob);
@@ -561,32 +579,38 @@ export function LiveHud() {
   };
 
   const startRec = async (title: string | null, temporary: boolean) => {
+    const active = live.capture();
     setErr(null);
     try {
       const snap = await api.startRecording(title, temporary);
-      if (snap) setRec(snap);
+      if (active() && snap) setRec(snap);
     } catch (e) {
+      if (!active()) return;
       setErr(String(e));
     }
   };
 
   const stopRec = async (discard: boolean) => {
+    const active = live.capture();
     setErr(null);
     try {
       await api.stopRecording(discard);
       const snap = await api.getRecordingStatus().catch(() => null);
-      if (snap) setRec(snap);
+      if (active() && snap) setRec(snap);
     } catch (e) {
+      if (!active()) return;
       setErr(String(e));
     }
   };
 
   const keepTemporary = async () => {
+    const active = live.capture();
     setErr(null);
     try {
       const snap = await api.keepTemporaryRecording();
-      if (snap) setRec(snap);
+      if (active() && snap) setRec(snap);
     } catch (e) {
+      if (!active()) return;
       setErr(String(e));
     }
   };
@@ -610,16 +634,20 @@ export function LiveHud() {
   };
 
   const refreshLiveSummary = async () => {
+    const active = live.capture();
     if (summaryBusy) return;
     setSummaryBusy(true);
     setErr(null);
     try {
       const next = await api.refreshLiveSummary();
-      setLiveSummary(next);
+      if (active()) setLiveSummary(next);
     } catch (e) {
+      if (!active()) return;
       setErr(String(e));
     } finally {
-      setSummaryBusy(false);
+      if (active()) {
+        setSummaryBusy(false);
+      }
     }
   };
 
@@ -632,7 +660,8 @@ export function LiveHud() {
   };
 
   const clickAgentButton = async (label: string) => {
-    if (thinking) return;
+    const active = live.capture();
+    if (thinking || !route.view) return;
     setErr(null);
     setStreamingText("");
     setLiveTools([]);
@@ -648,17 +677,19 @@ export function LiveHud() {
     setThinking(true);
     chatScroll.scrollToBottom();
     try {
-      await api.clickLiveButton(label);
-      const latest = await api.getLiveChat();
-      setChat(latest);
+      await api.clickLiveButton(label, route.view.revision);
+      if (active()) await api.getLiveChat().then(live.guard(setChat));
     } catch (e) {
+      if (!active()) return;
       setErr(String(e));
     } finally {
-      setThinking(false);
-      setPendingUserMsg(null);
-      setStreamingText("");
-      setLiveTools([]);
-      setConsents([]);
+      if (active()) {
+        setThinking(false);
+        setPendingUserMsg(null);
+        setStreamingText("");
+        setLiveTools([]);
+        setConsents([]);
+      }
     }
   };
 
@@ -666,6 +697,7 @@ export function LiveHud() {
     messageId: string,
     kind: "up" | "down" | "explain",
   ) => {
+    const active = live.capture();
     setErr(null);
     if (kind === "explain") {
       setThinking(true);
@@ -673,19 +705,22 @@ export function LiveHud() {
     }
     try {
       await api.reactLiveMessage(messageId, kind);
-      const latest = await api.getLiveChat();
-      setChat(latest);
+      if (active()) await api.getLiveChat().then(live.guard(setChat));
     } catch (e) {
+      if (!active()) return;
       setErr(String(e));
     } finally {
-      if (kind === "explain") {
-        setThinking(false);
-        setStreamingText("");
+      if (active()) {
+        if (kind === "explain") {
+          setThinking(false);
+          setStreamingText("");
+        }
       }
     }
   };
 
   const send = async (override?: string) => {
+    const active = live.capture();
     const raw = (override ?? input).trim();
     const activeAttachments = override ? [] : attachments;
     if ((!raw && activeAttachments.length === 0) || thinking) return;
@@ -732,9 +767,9 @@ export function LiveHud() {
     chatScroll.scrollToBottom();
     try {
       await api.askLiveAssistant(prompt, activeAttachments, route.view.revision);
-      const latest = await api.getLiveChat();
-      setChat(latest);
+      if (active()) await api.getLiveChat().then(live.guard(setChat));
     } catch (e) {
+      if (!active()) return;
       void route.refresh();
       if (!override) {
         setInput((cur) => cur || raw);
@@ -742,11 +777,13 @@ export function LiveHud() {
       }
       setErr(String(e));
     } finally {
-      setThinking(false);
-      setPendingUserMsg(null);
-      setStreamingText("");
-      setLiveTools([]);
-      setConsents([]);
+      if (active()) {
+        setThinking(false);
+        setPendingUserMsg(null);
+        setStreamingText("");
+        setLiveTools([]);
+        setConsents([]);
+      }
     }
   };
 
@@ -1041,7 +1078,7 @@ export function LiveHud() {
                   aria-label={yolo ? "Выключить режим YOLO" : "Включить режим YOLO"}
                   onClick={() => {
                     if (yolo) {
-                      api.setLiveYolo(false).then(setYolo).catch(() => {});
+                      api.setLiveYolo(false).then(live.guard(setYolo)).catch(() => {});
                     } else {
                       setYoloConfirmOpen(true);
                     }
@@ -1130,7 +1167,7 @@ export function LiveHud() {
               </TooltipContent>
             </Tooltip>
 
-            <MeetingModel route={route} variant="hud" busy={thinking} />
+            <MeetingModel key={rec?.id ?? "idle-hud"} route={route} variant="hud" busy={thinking} />
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -1204,7 +1241,7 @@ export function LiveHud() {
                 <DropdownMenuItem
                   onSelect={() => {
                     if (yolo) {
-                      api.setLiveYolo(false).then(setYolo).catch(() => {});
+                      api.setLiveYolo(false).then(live.guard(setYolo)).catch(() => {});
                     } else {
                       setYoloConfirmOpen(true);
                     }
@@ -1457,11 +1494,11 @@ export function LiveHud() {
                 compact
                 onSaveItems={(next) => {
                   setAgenda(next);
-                  api.setLiveAgenda(next).then(setAgenda).catch(() => {});
+                  api.setLiveAgenda(next).then(live.guard(setAgenda)).catch(() => {});
                 }}
                 onToggleItem={(id, done) => {
                   setAgenda((prev) => prev.map((it) => (it.id === id ? { ...it, done } : it)));
-                  api.toggleLiveAgendaItem(id, done).then(setAgenda).catch(() => {});
+                  api.toggleLiveAgendaItem(id, done).then(live.guard(setAgenda)).catch(() => {});
                 }}
               />
             </div>
@@ -1669,11 +1706,11 @@ export function LiveHud() {
                   compact
                   onSaveItems={(next) => {
                     setAgenda(next);
-                    api.setLiveAgenda(next).then(setAgenda).catch(() => {});
+                    api.setLiveAgenda(next).then(live.guard(setAgenda)).catch(() => {});
                   }}
                   onToggleItem={(id, done) => {
                     setAgenda((prev) => prev.map((it) => (it.id === id ? { ...it, done } : it)));
-                    api.toggleLiveAgendaItem(id, done).then(setAgenda).catch(() => {});
+                    api.toggleLiveAgendaItem(id, done).then(live.guard(setAgenda)).catch(() => {});
                   }}
                 />
               ) : (
@@ -2047,20 +2084,21 @@ export function LiveHud() {
                             aria-label="Снять экран для ассистента"
                             onClick={async () => {
                               if (capturingSlide) return;
+                              const active = live.capture();
                               setCapturingSlide(true);
                               setErr(null);
                               try {
                                 const res = await api.captureLiveSlide(null);
-                                if (res.path) {
+                                if (active() && res.path) {
                                   setAttachments((prev) =>
                                     prev.includes(res.path) ? prev : [...prev, res.path],
                                   );
                                 }
-                                inputRef.current?.focus();
+                                if (active()) inputRef.current?.focus();
                               } catch (e) {
-                                setErr(String(e));
+                                if (active()) setErr(String(e));
                               } finally {
-                                setCapturingSlide(false);
+                                if (active()) setCapturingSlide(false);
                               }
                             }}
                             className={`shrink-0 rounded-xl text-muted hover:text-accent ${
@@ -2195,7 +2233,7 @@ export function LiveHud() {
         confirmLabel="Очистить"
         destructive
         onConfirm={() => {
-          api.clearLiveChat().then(() => setChat([])).catch(() => {});
+          api.clearLiveChat().then(live.guard(() => setChat([]))).catch(() => {});
         }}
       />
 
@@ -2208,8 +2246,7 @@ export function LiveHud() {
         destructive
         onConfirm={async () => {
           setYoloConfirmOpen(false);
-          const next = await api.setLiveYolo(true).catch(() => false);
-          setYolo(next);
+          await api.setLiveYolo(true).then(live.guard(setYolo)).catch(() => {});
         }}
       />
     </div>

@@ -261,8 +261,8 @@ export const api = {
       message, routeRevision,
       attachments: attachments && attachments.length > 0 ? attachments : null,
     }),
-  clickLiveButton: (label: string) =>
-    invoke<ChatEntry>("click_live_button", { label }),
+  clickLiveButton: (label: string, routeRevision: string) =>
+    invoke<ChatEntry>("click_live_button", { label, routeRevision }),
   reactLiveMessage: (messageId: string, kind: "up" | "down" | "explain") =>
     invoke<ChatEntry | null>("react_live_message", { messageId, kind }),
   refreshLiveSummary: () => invoke<LiveSummaryState>("refresh_live_summary"),

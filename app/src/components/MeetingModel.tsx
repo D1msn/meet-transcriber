@@ -41,8 +41,11 @@ function describe(target: MeetingDestination) {
 export function useMeetingRoute(id: string | null, sessionId?: string | null) {
   const key = JSON.stringify([id, sessionId]);
   const serial = useRef(0);
+  const activeKey = useRef(key);
   const [snapshot, setSnapshot] = useState<{ key: string; view: MeetingRoute | null }>();
   const refresh = useCallback(async () => {
+    // A native dialog in the previous meeting can finish after the next one opens.
+    if (activeKey.current !== key) return;
     const ticket = ++serial.current;
     try {
       const view = await api.meetingRoute(id);
@@ -52,15 +55,23 @@ export function useMeetingRoute(id: string | null, sessionId?: string | null) {
     }
   }, [key, id]);
   useEffect(() => {
+    activeKey.current = key;
     void refresh();
-    const subs = ["settings:updated", "meeting:route", "live:reset"].map((event) =>
-      listen(event, () => void refresh()).catch(() => undefined),
+    const events = ["settings:updated", "meeting:route"];
+    if (id === null) events.push("live:reset");
+    const subs = events.map((event) =>
+      listen(event, () => {
+        if (activeKey.current !== key) return;
+        if (event === "live:reset") setSnapshot(undefined);
+        void refresh();
+      }).catch(() => undefined),
     );
     return () => {
+      activeKey.current = "";
       serial.current++;
       for (const sub of subs) void sub.then((off) => off?.());
     };
-  }, [refresh]);
+  }, [key, id, refresh]);
   const view = snapshot?.key === key ? snapshot.view : undefined;
   return { id, view, refresh };
 }

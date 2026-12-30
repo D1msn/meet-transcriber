@@ -2,7 +2,7 @@
 
 use crate::jobs::{JobInfo, JobManager};
 use crate::pty::PtyManager;
-use crate::recorder::{LiveSegment, RecorderManager};
+use crate::recorder::{ChatStamp, LiveSegment, RecorderManager};
 use crate::system::{
     self, CategoryDef, DiagnosticsPayload, GroupDef, OwnerVoiceStatus, ReplacementRule, UpdateInfo,
 };
@@ -494,9 +494,9 @@ pub fn meeting_route(state: State<'_, AppState>, id: Option<String>) -> Result<R
 
 /// The renderer never grants consent. Compare an immutable plan again after the native dialog.
 #[derive(Clone, Copy)]
-enum RouteUse {
-    Chat,
-    Select,
+enum RouteUse<'a> {
+    Chat(Option<&'a ChatStamp>),
+    Select(Option<&'a ChatStamp>),
     Once,
     Terminal,
 }
@@ -508,10 +508,10 @@ async fn authorize_route(
     provider: Option<String>,
     model: Option<String>,
     revision: Option<&str>,
-    usage: RouteUse,
+    usage: RouteUse<'_>,
 ) -> Result<LlmConfig, String> {
     use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
-    let reset = matches!(usage, RouteUse::Select) && provider.is_none();
+    let reset = matches!(usage, RouteUse::Select(_)) && provider.is_none();
     let plan = route.plan(
         &state.settings.read().unwrap().llm,
         provider.as_deref(),
@@ -520,7 +520,7 @@ async fn authorize_route(
         revision,
     )?;
     let persist =
-        matches!(usage, RouteUse::Select) || (matches!(usage, RouteUse::Chat) && !plan.bound);
+        matches!(usage, RouteUse::Select(_)) || (matches!(usage, RouteUse::Chat(_)) && !plan.bound);
     if let Some(ref message) = plan.prompt {
         let scope = if persist {
             "Для этой встречи, включая автоматические запросы и обработку после записи."
@@ -545,7 +545,12 @@ async fn authorize_route(
             return Err("Передача отменена. Данные не отправлены.".into());
         }
     }
-    let cfg = plan.finish(&state.settings.read().unwrap().llm, true, persist)?;
+    let cfg = match usage {
+        RouteUse::Chat(Some(sent)) | RouteUse::Select(Some(sent)) => {
+            state.recorder.finish_live_route(sent, plan, true, persist)?
+        }
+        _ => plan.finish(&state.settings.read().unwrap().llm, true, persist)?,
+    };
     if persist {
         state.recorder.notify_route_changed();
     }
@@ -561,7 +566,11 @@ pub async fn select_meeting_model(
     provider: Option<String>,
     model: Option<String>,
 ) -> Result<RouteView, String> {
-    let route = route_for(&state, id.as_deref())?;
+    let live = id.is_none().then(|| state.recorder.chat_stamp()).transpose()?;
+    let route = match &live {
+        Some(sent) => state.recorder.route_for_chat(sent)?,
+        None => route_for(&state, id.as_deref())?,
+    };
     authorize_route(
         &app,
         &state,
@@ -569,7 +578,7 @@ pub async fn select_meeting_model(
         provider,
         model,
         Some(&revision),
-        RouteUse::Select,
+        RouteUse::Select(live.as_ref()),
     )
     .await?;
     route.view(&state.settings.read().unwrap().llm)
@@ -745,7 +754,7 @@ pub async fn ask_assistant(
         None,
         None,
         Some(&route_revision),
-        RouteUse::Chat,
+        RouteUse::Chat(None),
     )
     .await?;
     let (profile, autonomy, kb_exclude) = {
@@ -1249,21 +1258,22 @@ pub async fn ask_live_assistant(
 ) -> Result<ChatEntry, String> {
     let recorder = state.recorder.clone();
     let mut sent = recorder.chat_stamp()?;
-    let route = recorder.live_route()?;
+    let route = recorder.route_for_chat(&sent)?;
     let view = route.view(&state.settings.read().unwrap().llm)?;
     let local = matches!(message.split_whitespace().next(), Some("/help" | "/mcp"));
     if !view.bound && !local {
-        authorize_route(
+        let cfg = authorize_route(
             &app,
             &state,
             &route,
             None,
             None,
             Some(&route_revision),
-            RouteUse::Chat,
+            RouteUse::Chat(Some(&sent)),
         )
         .await?;
-        sent.route_revision = Some(route.view(&state.settings.read().unwrap().llm)?.revision);
+        sent.route_revision =
+            Some(route.revision_after_binding(&state.settings.read().unwrap().llm, &cfg)?);
     } else {
         sent.route_revision = Some(route_revision);
     }
@@ -1277,9 +1287,11 @@ pub async fn ask_live_assistant(
 pub async fn click_live_button(
     state: State<'_, AppState>,
     label: String,
+    route_revision: String,
 ) -> Result<ChatEntry, String> {
     let recorder = state.recorder.clone();
-    let sent = recorder.chat_stamp()?;
+    let mut sent = recorder.chat_stamp()?;
+    sent.route_revision = Some(route_revision);
     tokio::task::spawn_blocking(move || recorder.click_live_button(label, sent))
         .await
         .map_err(|e| e.to_string())?
